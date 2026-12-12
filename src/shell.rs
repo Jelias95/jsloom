@@ -1,11 +1,10 @@
 use crate::{
-    exit,
     manager::{self, Manager},
     node,
     project::{self, Project},
 };
 use anyhow::{Context, Result, ensure};
-use std::{env, fs, os::unix::fs::symlink, path::Path, process::ExitCode};
+use std::{env, fs, os::unix::fs::symlink, path::Path, process::Command};
 
 const NAMES: &[&str] = &["node", "npm", "npx", "pnpm", "yarn", "bun"];
 
@@ -68,7 +67,7 @@ pub fn selection(cwd: &Path, preferred: Option<&str>) -> Result<(String, Option<
     Ok(("lts/*".into(), None))
 }
 
-pub fn dispatch(home: &Path, name: &str) -> Result<ExitCode> {
+pub fn dispatch(home: &Path, name: &str) -> Result<Command> {
     let cwd = env::current_dir()?;
     let (spec, project_manager) = selection(&cwd, None)?;
     let node = node::ensure(home, &spec)?;
@@ -93,5 +92,6 @@ pub fn dispatch(home: &Path, name: &str) -> Result<ExitCode> {
             pm.cmd(home, &node, &cwd)?
         }
     };
-    Ok(exit(cmd.args(env::args_os().skip(1)).status()?))
+    cmd.args(env::args_os().skip(1));
+    Ok(cmd)
 }

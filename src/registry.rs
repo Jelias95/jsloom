@@ -34,6 +34,7 @@ const LOCKFILES: [&str; 6] = [
 /// never sleepable because there is no install tree to remove.
 const PNP_MARKER: &str = ".pnp.cjs";
 
+#[derive(serde::Serialize)]
 pub struct Item {
     pub root: PathBuf,
     pub node: String,
@@ -43,6 +44,7 @@ pub struct Item {
     pub status: String,
     pub last_used: String,
     pub detail: String,
+    pub checkout: Option<crate::discovery::Checkout>,
 }
 
 pub struct Registry {
@@ -69,6 +71,13 @@ impl Registry {
         let conn = Connection::open(home.join(DB_NAME))
             .with_context(|| format!("opening registry in {}", home.display()))?;
         conn.busy_timeout(Duration::from_secs(10))?;
+        if conn.pragma_query_value(None,"user_version", |row| row.get::<_,i64>(0))? >= 1 {
+            return Ok(Self { home,conn });
+        }
+        // Serialise first use across multiple agents. SQLite's initial WAL
+        // transition can otherwise fail with BUSY before the schema exists.
+        let init = fs::File::open(&home)?;
+        init.lock()?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS projects (
@@ -85,7 +94,8 @@ impl Registry {
              ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS projects_last_used ON projects(last_used);
              CREATE TABLE IF NOT EXISTS discovered (root TEXT PRIMARY KEY) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS kept_runtimes (path TEXT PRIMARY KEY) WITHOUT ROWID;",
+             CREATE TABLE IF NOT EXISTS kept_runtimes (path TEXT PRIMARY KEY) WITHOUT ROWID;
+             PRAGMA user_version = 1;",
         )?;
         Ok(Self { home, conn })
     }
@@ -159,6 +169,25 @@ impl Registry {
         Ok(entry.stamp)
     }
 
+    pub fn empty_install(&self, root:&Path) -> Result<bool> {
+        Ok(self.load_entry(utf8_path(root)?)?.is_some_and(|e|status(&e)=="ready (empty)"))
+    }
+
+    /// A warm launch should not issue a durable commit on each invocation.
+    /// Coalescing is conservative: inactive cleanup grants the same grace.
+    pub fn current(&self, root: &Path, stamp: &str) -> Result<bool> {
+        let Some(entry) = self.load_entry(utf8_path(root)?)? else { return Ok(false) };
+        if entry.stamp.as_deref() != Some(stamp) ||
+            !matches!(status(&entry), "active" | "ready (pnp)" | "ready (empty)") { return Ok(false); }
+        let now = now_unix();
+        if entry.last_used > now - ACTIVITY_WINDOW { return Ok(true); }
+        self.conn.execute(
+            "UPDATE projects SET last_used = ?2 WHERE root = ?1 AND last_used <= ?3",
+            params![utf8_path(root)?, now, now - ACTIVITY_WINDOW],
+        )?;
+        Ok(true)
+    }
+
     /// Clear the recorded dependency stamp for a canonical root, if present.
     /// Call before modifying an existing install so a stale stamp is never
     /// mistaken for current.
@@ -212,11 +241,33 @@ impl Registry {
         Ok(paths.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn cached_inventory(&self) -> Result<Vec<Item>> {
+        let now = now_unix();
+        let mut query = self.conn.prepare(
+            "SELECT roots.root,p.node,p.manager,p.last_used
+             FROM (SELECT root FROM projects UNION SELECT root FROM discovered) AS roots
+             LEFT JOIN projects p ON p.root=roots.root ORDER BY roots.root"
+        )?;
+        let rows = query.query_map([], |row| {
+            let last: Option<i64> = row.get(3)?;
+            Ok(Item {
+                root: PathBuf::from(row.get::<_,String>(0)?),
+                node: String::new(), manager: String::new(),
+                installed_node: row.get(1)?, installed_manager: row.get(2)?,
+                last_used: last.map(|time| age(time,now)).unwrap_or_else(|| "never".into()),
+                detail: String::new(), status: "cached".into(), checkout: None,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn inventory(&self) -> Result<Vec<Item>> {
         let now = now_unix();
+        let mut managed: std::collections::HashMap<_,_> = self.load_all()?.into_iter()
+            .map(|entry|(entry.root.clone(),entry)).collect();
         let mut items = Vec::new();
         for root in self.inventory_roots()? {
-            let entry = self.load_entry(utf8_path(&root)?)?;
+            let entry = managed.remove(utf8_path(&root)?);
             let mut item = Item {
                 node: String::new(),
                 manager: String::new(),
@@ -228,6 +279,7 @@ impl Registry {
                     .map(|e| age(e.last_used, now))
                     .unwrap_or_else(|| "never".into()),
                 detail: String::new(),
+                checkout: crate::discovery::checkout(&root),
                 root,
             };
             let path = &item.root;
@@ -244,7 +296,7 @@ impl Registry {
                     Ok(project) => {
                         let state = match entry.as_ref() {
                             Some(e) => match status(e) {
-                                state @ ("active" | "ready (pnp)") => {
+                                state @ ("active" | "ready (pnp)" | "ready (empty)") => {
                                     match project.stamp(&e.node, &e.manager) {
                                         Ok(stamp) if e.stamp.as_ref() == Some(&stamp) => state,
                                         Ok(_) => "stale",
@@ -265,7 +317,7 @@ impl Registry {
                             ),
                             None => "Not managed; run nv sync or nv run in this project".into(),
                         };
-                        if path.join(".git").is_file() {
+                        if item.checkout.as_ref().is_some_and(|c| c.linked) {
                             item.detail.push_str("  |  linked checkout");
                         }
                         item.status = state.into();
@@ -283,14 +335,18 @@ impl Registry {
         Ok(items)
     }
 
-    pub fn list(&self) -> Result<()> {
-        let entries = self.inventory()?;
+    pub fn list(&self, json: bool, worktrees: Option<&Path>, cached: bool) -> Result<()> {
+        let mut entries = if cached { self.cached_inventory()? } else { self.inventory()? };
+        if let Some(common) = worktrees {
+            entries.retain(|e|e.checkout.as_ref().is_some_and(|c| c.common==common));
+        }
+        if json { return crate::json(&entries); }
         if entries.is_empty() {
             println!("no projects recorded");
             return Ok(());
         }
         let safe = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
-        let rows: Vec<[String; 5]> = entries
+        let rows: Vec<[String; 6]> = entries
             .iter()
             .map(|e| {
                 [
@@ -298,11 +354,12 @@ impl Registry {
                     safe(e.installed_node.as_deref().unwrap_or(&e.node)),
                     safe(e.installed_manager.as_deref().unwrap_or(&e.manager)),
                     e.last_used.clone(),
+                    e.checkout.as_ref().map(|c|safe(c.branch.as_deref().unwrap_or("detached"))).unwrap_or_default(),
                     e.status.clone(),
                 ]
             })
             .collect();
-        let headers = ["ROOT", "NODE", "MANAGER", "LAST USED", "STATUS"];
+        let headers = ["ROOT", "NODE", "MANAGER", "LAST USED", "BRANCH", "STATUS"];
         let mut widths = headers.map(str::len);
         for row in &rows {
             for (i, field) in row.iter().enumerate() {
@@ -401,7 +458,7 @@ impl Registry {
         }
 
         if let Some(days) = inactive_days {
-            let cutoff = now_unix().saturating_sub((days as i64).saturating_mul(86_400));
+            let cutoff = inactive_cutoff(days);
             let mut slept = 0usize;
             for entry in self.load_all()? {
                 if !entry.synced || entry.stamp.is_none() || entry.nm_identity.is_none() {
@@ -452,7 +509,7 @@ impl Registry {
             bail!("{} is not in a synced state", path.display());
         }
         if let Some(days) = min_inactive_days {
-            let cutoff = now_unix().saturating_sub((days as i64).saturating_mul(86_400));
+            let cutoff = inactive_cutoff(days);
             if entry.last_used > cutoff {
                 bail!("{} was used since it was selected", path.display());
             }
@@ -593,6 +650,13 @@ fn missing(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
+const ACTIVITY_WINDOW: i64 = 300;
+
+fn inactive_cutoff(days:u64)->i64 {
+    if days == 0 { return now_unix(); }
+    now_unix().saturating_sub((days as i64).saturating_mul(86_400)).saturating_sub(ACTIVITY_WINDOW)
+}
+
 fn status(entry: &Entry) -> &'static str {
     let root = Path::new(&entry.root);
     let root_meta = match real_dir_metadata(root) {
@@ -614,6 +678,7 @@ fn status(entry: &Entry) -> &'static str {
         }
         Some(_) => "changed",
         None if pnp_marker(root) && entry.nm_identity.is_none() => "ready (pnp)",
+        None if missing(&nm) && !entry.synced && entry.stamp.is_some() => "ready (empty)",
         None if missing(&nm) => "sleeping",
         None => "changed",
     }

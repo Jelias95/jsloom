@@ -5,7 +5,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-use walkdir::WalkDir;
+use crate::workspace::Members;
 
 const LOCKS: &[(&str, &str)] = &[
     ("npm-shrinkwrap.json", "npm"),
@@ -21,7 +21,8 @@ pub struct Project {
     pub package: PathBuf,
     pub node: String,
     pub manager: String,
-    workspace: bool,
+    members: Members,
+    pub scripts: Value,
 }
 
 fn manifest(dir: &Path) -> Result<Value> {
@@ -147,34 +148,37 @@ fn manager(dir: &Path, data: &Value, preferred: Option<&str>) -> Result<String> 
     })
 }
 
+// Stop at a checkout boundary, even in a .worktrees directory nested
+// inside another workspace with its own lockfile.
+fn workspace_parent(package: &Path, data:&Value) -> Result<Option<(PathBuf,Value)>> {
+    if workspace(package,data) || package.join(".git").exists()
+        || LOCKS.iter().any(|(file,_)|package.join(file).is_file()) { return Ok(None); }
+    for dir in package.ancestors().skip(1) {
+        if dir.join("package.json").is_file() {
+            let parent = manifest(dir)?;
+            if workspace(dir,&parent) {return Ok(Some((dir.into(),parent)));}
+        }
+        if dir.join(".git").exists() { break; }
+    }
+    Ok(None)
+}
+
+pub fn root_for(package:&Path)->Result<PathBuf> {
+    if package.join(".git").exists() {return Ok(package.into());}
+    Ok(workspace_parent(package,&manifest(package)?)?.map_or_else(||package.to_path_buf(), |(root,_)|root))
+}
+
 impl Project {
     pub fn find(start: &Path, preferred: Option<&str>) -> Result<Self> {
-        let package = start
-            .ancestors()
+        let package = start.ancestors().take_while(|p| !p.join(".git").exists() || p.join("package.json").is_file())
             .find(|p| p.join("package.json").is_file())
             .context("no package.json found; run `nv init` first")?;
-        let mut root = package;
-        let mut data = manifest(root)?;
-        for dir in package.ancestors() {
-            if dir != package && dir.join("package.json").is_file() {
-                let parent = manifest(dir)?;
-                if workspace(dir, &parent) {
-                    root = dir;
-                    data = parent;
-                    break;
-                }
-            }
-            if dir.join(".git").exists()
-                || dir == package
-                    && (workspace(dir, &data)
-                        || LOCKS.iter().any(|(file, _)| dir.join(file).exists()))
-            {
-                break;
-            }
-        }
+        let mut package_data = manifest(package)?;
+        let parent = workspace_parent(package,&package_data)?;
+        let (root,data) = parent.as_ref().map_or((package,&package_data),|(path,value)|(path.as_path(),value));
         let mut node = None;
         for dir in root.ancestors() {
-            node = node_spec(dir, if dir == root { &data } else { &Value::Null })?;
+            node = node_spec(dir, if dir == root { data } else { &Value::Null })?;
             if node.is_some() || dir.join(".git").exists() {
                 break;
             }
@@ -190,8 +194,9 @@ impl Project {
             root: root.into(),
             package: package.into(),
             node,
-            manager: manager(root, &data, preferred)?,
-            workspace: workspace(root, &data),
+            manager: manager(root, data, preferred)?,
+            members: Members::from_manifest(root, data),
+            scripts: package_data.get_mut("scripts").map(Value::take).unwrap_or_default(),
         })
     }
 
@@ -200,35 +205,19 @@ impl Project {
     }
 
     pub fn script(&self, name: &str) -> Result<()> {
-        if name.starts_with('-') || !manifest(&self.package)?["scripts"][name].is_string() {
+        if name.starts_with('-') || !self.scripts[name].is_string() {
             bail!("no script {name:?} in {}", self.package.display());
         }
         Ok(())
     }
 
-    // Include all workspace manifests so switching branches cannot reuse the wrong install.
+    // Hash content, not mtimes: worktrees and branch switches can preserve timestamps.
     pub fn stamp(&self, node: &str, manager: &str) -> Result<String> {
         let mut hash = Sha256::new();
         hash.update(self.node.as_bytes());
         hash.update([0]);
         let mut inputs = vec![self.root.join("package.json")];
-        if self.workspace {
-            for entry in WalkDir::new(&self.root)
-                .sort_by_file_name()
-                .into_iter()
-                .filter_entry(|e| {
-                    !matches!(
-                        e.file_name().to_str(),
-                        Some("node_modules" | ".git" | ".yarn" | "dist" | "target" | ".next")
-                    )
-                })
-            {
-                let entry = entry?;
-                if entry.depth() > 1 && entry.file_name() == "package.json" {
-                    inputs.push(entry.into_path());
-                }
-            }
-        }
+        self.members.manifests(&self.root, &mut inputs)?;
         for name in LOCKS.iter().map(|&(name, _)| name).chain([
             ".npmrc",
             ".yarnrc.yml",

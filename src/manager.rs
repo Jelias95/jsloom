@@ -19,8 +19,8 @@ pub fn command(home: &Path, node: &Node, bin: &Path, program: &str) -> Result<Co
     let mut cmd = Command::new(bin.join(program));
     let path = env::var_os("PATH").unwrap_or_default();
     let path = env::join_paths(
-        [bin.to_path_buf(), node.bin.clone(), home.join("bin")]
-            .into_iter()
+        (bin != node.bin).then(|| bin.to_owned()).into_iter()
+            .chain([node.bin.clone(), home.join("bin")])
             .chain(env::split_paths(&path)),
     )?;
     cmd.env("PATH", path)
@@ -79,12 +79,16 @@ fn provision(home: &Path, node: &Node, name: &str, pin: &str) -> Result<PathBuf>
         "managers"
     });
     let key = format!("{name}-{version}-{:x}", Sha256::digest(pin));
-    let dir = managers.join(key);
+    let dir = managers.join(&key);
     let bin = dir.join("node_modules/.bin");
     if bin.join(name).is_file() {
         return Ok(bin);
     }
     fs::create_dir_all(&managers)?;
+    let lock = fs::File::options().create(true).truncate(false).write(true)
+        .open(managers.join(format!(".{key}.lock")))?;
+    lock.lock()?;
+    if bin.join(name).is_file() { return Ok(bin); }
     let staging = tempfile::tempdir_in(&managers)?;
     let tmp = staging.path();
     let source = format!("{package}@{version}");
@@ -136,12 +140,7 @@ fn provision(home: &Path, node: &Node, name: &str, pin: &str) -> Result<PathBuf>
             .as_str()
             .context("missing manager version")?,
     )?;
-    // Another project may be provisioning the same pinned executable concurrently.
-    if let Err(err) = fs::rename(tmp, &dir)
-        && !bin.join(name).is_file()
-    {
-        return Err(err.into());
-    }
+    fs::rename(tmp, &dir)?;
     Ok(bin)
 }
 
@@ -161,14 +160,10 @@ impl Manager {
         };
         // pnpm 12's npm wrapper is a shebang-less script until its lifecycle
         // hooks run. Bootstrap disables hooks; use the shipped executable.
-        let native = bin.join(format!(
-            "../@pnpm/exe.linux-{}/",
-            match env::consts::ARCH {
-                "x86_64" => "x64",
-                "aarch64" => "arm64",
-                other => other,
-            }
-        ));
+        let native = || bin.join(match env::consts::ARCH {
+            "x86_64" => "../@pnpm/exe.linux-x64",
+            _ => "../@pnpm/exe.linux-arm64",
+        });
         let version = if spec == "npm" {
             let metadata: serde_json::Value = serde_json::from_slice(&fs::read(
                 bin.join("../lib/node_modules/npm/package.json"),
@@ -180,8 +175,8 @@ impl Manager {
         } else {
             fs::read_to_string(bin.join(".nv-version"))?
         };
-        let bin = if name == "pnpm" && native.join("pnpm").is_file() {
-            native
+        let bin = if name == "pnpm" && native().join("pnpm").is_file() {
+            native()
         } else {
             bin
         };
@@ -215,6 +210,7 @@ impl Manager {
         rebuild: bool,
     ) -> Result<()> {
         let mut cmd = self.cmd(home, node, &project.root)?;
+        cmd.env("NV_INSTALL_ROOT", &project.root);
         let locked = project.locked();
         let existing = project.root.join("node_modules").try_exists()?;
         eprintln!(
@@ -250,12 +246,33 @@ impl Manager {
         if existing && rebuild && (self.name == "npm" || self.id.starts_with("yarn@4.")) {
             check(
                 self.cmd(home, node, &project.root)?
+                    .env("NV_INSTALL_ROOT", &project.root)
                     .arg("rebuild")
                     .status()?,
                 "native dependency rebuild",
             )?;
         }
         Ok(())
+    }
+
+    pub fn local(&self,home:&Path,node:&Node, project:&Project, name:&str, args:&[OsString])->Result<Command>{
+        ensure!(!name.is_empty() && !name.starts_with('-') && !name.contains('/') && name!="." && name!="..", "expected a local binary name");
+        if self.name=="yarn" && project.root.join(".pnp.cjs").is_file(){
+            let mut cmd=self.cmd(home,node,&project.package)?;
+            cmd.args(["run","--binaries-only",name]).args(args);
+            return Ok(cmd);
+        }
+        let mut bins=Vec::new();
+        for dir in project.package.ancestors() {
+            bins.push(dir.join("node_modules/.bin"));
+            if dir==project.root { break; }
+        }
+        let target=bins.iter().find(|bin|bin.join(name).is_file()).with_context(||format!("no installed binary {name:?} in this project"))?;
+        let mut cmd=command(home,node,&self.bin,target.join(name).to_str().context("binary path must be UTF-8")?)?;
+        let existing=cmd.get_envs().find_map(|(key,val)| if key=="PATH" {val} else {None}).context("missing execution PATH")?;
+        let path=env::join_paths(bins.into_iter().chain(env::split_paths(existing)))?;
+        cmd.current_dir(&project.package).env("PATH",path).args(args);
+        Ok(cmd)
     }
 
     pub fn run(
@@ -265,12 +282,13 @@ impl Manager {
         package: &Path,
         script: &str,
         args: &[OsString],
-    ) -> Result<ExitStatus> {
+    ) -> Result<Command> {
         let mut cmd = self.cmd(home, node, package)?;
         cmd.args(["run", script]);
         if self.name == "npm" && !args.is_empty() {
             cmd.arg("--");
         }
-        Ok(cmd.args(args).status()?)
+        cmd.args(args);
+        Ok(cmd)
     }
 }
