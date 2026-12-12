@@ -102,3 +102,33 @@ fn publication_failure_restores_earlier_files() -> Result<()> {
     assert_eq!(fs::read_to_string(root.path().join(MANIFEST))?, "original");
     Ok(())
 }
+
+#[test]
+fn compatible_peers_share_the_highest_common_host_and_reuse_the_lock() -> Result<()> {
+    let manifest = json!({"dependencies":{"left":"1","right":"1"}});
+    let mut previous = Packages::new();
+    for (name, spec) in [("left", ">=1 <3"), ("right", ">=2")] {
+        let mut plugin = package(name, "1.0.0");
+        plugin["peerDependencies"] = json!({"host":spec});
+        previous.insert(graph::child("", name), plugin);
+    }
+    let mut fetches = 0;
+    let solved = resolve::solve(&manifest, &previous, |name| {
+        fetches += 1;
+        let mut versions = json!({});
+        for version in ["1.0.0", "2.1.0", "2.0.0", "3.0.0"] {
+            let locked = package(name, version);
+            versions[version] = json!({"name":name,"version":version,"dist":{"tarball":locked["resolved"],"integrity":locked["integrity"]}});
+        }
+        Ok(json!({"versions":versions}))
+    })?;
+    assert_eq!(solved["node_modules/host"]["version"], "2.1.0");
+    assert_eq!(fetches, 1);
+    assert_eq!(solved[""], manifest);
+    assert!(graph::validate(&manifest, &solved)?.contains("node_modules/host"));
+    let replay = resolve::solve(&manifest, &solved, |_| {
+        anyhow::bail!("unexpected registry request")
+    })?;
+    assert_eq!(encode(&replay)?, encode(&solved)?);
+    Ok(())
+}

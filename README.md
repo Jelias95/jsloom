@@ -20,7 +20,7 @@ Existing projects stay in **compatibility mode**: no nv manifest, extra lockfile
 Linux/WSL2 with glibc, `curl`, `tar`, gzip and CA certificates. The release binary is for x86-64, built on Ubuntu 24.04. Linux arm64 is supported in source but untested.
 
 ```sh
-gh release download v0.5.0 -R Jelias95/nv -p nv-linux-x86_64
+gh release download v0.6.0 -R Jelias95/nv -p nv-linux-x86_64
 install -Dm755 nv-linux-x86_64 ~/.local/bin/nv
 nv --version
 ```
@@ -56,7 +56,9 @@ Preview validates versions, edges, platform constraints, registry locations and 
 
 Rollback checks the original lock digest and reconstructed graph. It refuses to discard a changed graph, restore a different source lock, or undo native dependency edits. Use version control to retain both inputs before making changes. `nv export --manager npm` and `nv export --manager pnpm` create new lockfiles, never overwrite existing files or switch backends. Export to a clean branch or directory with no conflicting manager lockfiles. Preview with `--dry-run`.
 
-Supported import formats: npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, and flat text Bun v1/v2. Use compatibility mode for Yarn, binary Bun locks, workspace graphs, private registries, custom manager configuration, aliases, patches, Git/file dependencies, install hooks and native builds. Peer requirements must already be representable in the graph. Unsupported inputs fail rather than silently changing managers. This is not a full reproduction of npm's dependency solver.
+Supported import formats: npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, and flat text Bun v1/v2. Use compatibility mode for Yarn, binary Bun locks, workspace graphs, private registries, custom manager configuration, aliases, patches, Git/file dependencies, install hooks and native builds.
+
+Native resolution intersects peer ranges, reuses compatible locked versions, otherwise chooses the highest common stable host. Required peers can be added to the graph without rewriting your direct dependencies. Optional peers constrain an installed host but do not create one. Private child packages cannot supply a peer. Conflicts, incompatible nested contexts or a nonconverging graph stop installation; this is not full npm backtracking.
 
 `nv sync --locked` refuses native dependency drift. `nv sync --offline` also refuses to download Node or packages. Both require `nv.lock`. Verified SHA-512/SHA-256 tarballs live in `$NV_HOME/store`. On filesystems supporting reflinks, nv clones verified expanded files copy-on-write. Elsewhere (including typical WSL ext4) it extracts isolated writable copies. `nv storage` counts hardlinks once but cannot account for shared reflink extents. GC does not prune this store.
 
@@ -153,6 +155,7 @@ cargo build --locked --release
 NV_BIN=target/release/nv python3 tests/agents.py
 NV_BIN=target/release/nv python3 -B tests/native.py
 python3 tests/model.py
+NV_BIN=target/release/nv uv run --no-project --with z3-solver==4.15.4.0 python tests/proofs.py
 python3 bench/launch.py --binary target/release/nv --projects 100 --runs 21
 ```
 
@@ -160,7 +163,7 @@ The integration suite uses Python 3, Git and a real Node distribution with npm. 
 
 `src/cli.rs` parses commands. `src/backend.rs` coordinates checkout leases, runtime selection, freshness checks and handoff. `src/manager.rs` owns compatibility operations. `src/native/` separates lock translation (`migrate`, `pnpm`), registry resolution (`resolve`), graph checks (`graph`), archive verification and extraction (`store`), and staged publication (`install`).
 
-`tests/model.py` exhaustively explores a finite transition system for two launchers, one editor and GC, including non-atomic lock downgrade and early exit. It checks reader/writer and GC exclusion and launch readiness. Negative controls drop the gate or inherited leases and must find counterexamples. This model assumes kernel lock semantics; it doesn't prove the Rust implementation, fairness or crash recovery. Real subprocess tests cover those lock boundaries. An explicit state walk keeps traces and CI reproducible without a solver. TLA+/TLC would suit a larger distributed protocol, Z3 a constraint-based resolver, and Lean a proof of general invariants; none is required by this bounded model.
+`tests/model.py` exhaustively explores two launchers, one editor and GC, including non-atomic lock downgrade and early exit. Negative controls drop the gate or inherited leases and must find counterexamples. `tests/proofs.py` uses Z3 to check the prefix invariant of forward/reverse file exchanges for arbitrary file counts. It also compares the real migration CLI with an independent solver on 144 small peer graphs. These checks assume successful atomic filesystem operations and kernel lock semantics; they don't prove the Rust implementation, fairness or power-loss recovery.
 
 Regression sources: [npm ci](https://github.com/npm/cli/blob/latest/test/lib/commands/ci.js) (dry-run, out-of-sync installs, build hooks discovered after extraction), [pnpm lockfile import](https://github.com/pnpm/pnpm/blob/main/pnpm/crates/lockfile-import/src/npm/tests.rs) (nested scoped versions), [npm #10442](https://github.com/npm/cli/issues/10442) (removed optional dependencies), [npm #10043](https://github.com/npm/cli/issues/10043) (platform-specific packages), and [pnpm #18903](https://github.com/pnpm/pnpm/issues/18903) (alias/override ambiguity). Tests use independent local fixtures, not live upstream checkouts.
 

@@ -19,3 +19,6 @@ jobs:
       - run: cargo build --locked
       - run: python3 tests/agents.py
       - run: python3 -B tests/native.py
+      - run: python3 -m venv "$RUNNER_TEMP/proofs"
+      - run: '"$RUNNER_TEMP/proofs/bin/pip" install --disable-pip-version-check z3-solver==4.15.4.0'
+      - run: '"$RUNNER_TEMP/proofs/bin/python" tests/proofs.py'

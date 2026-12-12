@@ -40,7 +40,7 @@ pub fn child(path: &str, name: &str) -> String {
     }
 }
 
-fn parent(path: &str) -> &str {
+pub(super) fn parent(path: &str) -> &str {
     path.rsplit_once("/node_modules/")
         .map_or("", |(dir, _)| dir)
 }
@@ -230,6 +230,10 @@ pub fn validate<'a>(manifest: &Value, packages: &'a Packages) -> Result<BTreeSet
         if let Some(peers) = record.get(PEERS) {
             for (key, range) in peers.as_object().context("invalid peers")? {
                 ensure!(valid_name(key), "invalid peer name");
+                ensure!(
+                    path.is_empty() || !packages.contains_key(&child(path, key)),
+                    "peer {key} must be visible from the parent of {path}"
+                );
                 if record["peerDependenciesMeta"][key]["optional"] == true
                     && lookup(packages, path, key).is_none()
                 {

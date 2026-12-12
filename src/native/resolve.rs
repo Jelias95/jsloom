@@ -2,7 +2,12 @@ use super::{Packages, fetch, graph};
 use anyhow::{Context, Result, ensure};
 use node_semver::Version;
 use serde_json::{Value, json};
-use std::{collections::VecDeque, fs, path::Path, process::ExitCode};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs,
+    path::Path,
+    process::ExitCode,
+};
 
 fn metadata(name: &str) -> Result<Value> {
     ensure!(graph::valid_name(name), "invalid registry name");
@@ -14,20 +19,20 @@ fn metadata(name: &str) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(file.path())?)?)
 }
 
-fn select(name: &str, spec: &str) -> Result<Value> {
-    let range = graph::range(spec)?;
-    let mut data = metadata(name)?;
+type Peers = BTreeMap<String, BTreeSet<String>>;
+
+fn select(name: &str, constraints: &[node_semver::Range], data: &Value) -> Result<Value> {
     let versions = data["versions"]
         .as_object()
         .context("missing registry versions")?;
     let version = versions
         .keys()
         .filter_map(|s| Version::parse(s).ok())
-        .filter(|v| !v.is_prerelease() && range.satisfies(v))
+        .filter(|v| !v.is_prerelease() && constraints.iter().all(|range| range.satisfies(v)))
         .max()
-        .with_context(|| format!("no stable release satisfies {name}@{spec}"))?
+        .context("no common stable version")?
         .to_string();
-    let info = &mut data["versions"][&version];
+    let info = &data["versions"][&version];
     ensure!(
         info["name"] == name && info["version"] == version,
         "registry identity mismatch for {name}"
@@ -45,8 +50,8 @@ fn select(name: &str, spec: &str) -> Result<Value> {
         "hasInstallScript",
         "bin",
     ] {
-        if let Some(value) = info.get_mut(field) {
-            record[field] = value.take();
+        if let Some(value) = info.get(field) {
+            record[field] = value.clone();
         }
     }
     Ok(record)
@@ -82,15 +87,111 @@ where
     Ok(packages)
 }
 
-pub fn update(manifest: &Value, previous: &Packages) -> Result<Packages> {
-    tree(manifest, |path, name, spec| {
-        if let Some((_, locked)) = graph::lookup(previous, path, name)
-            && graph::satisfies(spec, locked)?
-        {
-            return Ok(locked.clone());
+fn peer_constraints(packages: &Packages) -> Result<Peers> {
+    let mut required = Peers::new();
+    let mut optional = Vec::new();
+    for (path, record) in packages {
+        let Some(peers) = record.get("peerDependencies") else {
+            continue;
+        };
+        for (name, spec) in peers.as_object().context("invalid peers")? {
+            ensure!(graph::valid_name(name), "invalid peer name");
+            let spec = spec.as_str().context("invalid peer range")?;
+            if let Some((location, host)) = graph::lookup(packages, graph::parent(path), name)
+                && !graph::parent(location).is_empty()
+            {
+                ensure!(
+                    graph::satisfies(spec, host)?,
+                    "incompatible nested peer {name}@{spec} for {path}"
+                );
+                continue;
+            }
+            if record["peerDependenciesMeta"][name]["optional"] == true {
+                optional.push((name, spec));
+            } else {
+                required
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(spec.into());
+            }
         }
-        select(name, spec)
-    })
+    }
+    let direct = graph::dependencies(&packages[""], true)?;
+    for (name, spec) in optional {
+        if required.contains_key(name) || direct.contains_key(name.as_str()) {
+            required
+                .entry(name.clone())
+                .or_default()
+                .insert(spec.into());
+        }
+    }
+    Ok(required)
+}
+
+pub(super) fn solve(
+    manifest: &Value,
+    previous: &Packages,
+    mut fetch: impl FnMut(&str) -> Result<Value>,
+) -> Result<Packages> {
+    let mut registry = BTreeMap::new();
+    let root = graph::root_record(manifest)?;
+    let direct = graph::dependencies(&root, true)?;
+    let mut peers = Peers::new();
+    let mut visited = BTreeSet::new();
+    loop {
+        ensure!(
+            visited.len() < 32 && visited.insert(peers.clone()),
+            "peer constraints do not converge; pin the host explicitly"
+        );
+        let mut effective = root.clone();
+        for name in peers.keys().filter(|n| !direct.contains_key(n.as_str())) {
+            effective["dependencies"][name] = "*".into();
+        }
+        let mut packages = tree(&effective, |path, name, spec| {
+            let mut constraints = vec![graph::range(spec)?];
+            if path.is_empty()
+                && let Some(ranges) = peers.get(name)
+            {
+                for peer in ranges {
+                    constraints.push(graph::range(peer)?);
+                }
+            }
+            if let Some((_, locked)) = graph::lookup(previous, path, name) {
+                let version = Version::parse(graph::version(locked)?)?;
+                if constraints.iter().all(|r| r.satisfies(&version)) {
+                    return Ok(locked.clone());
+                }
+            }
+            let ranges = peers.get(name).filter(|_| path.is_empty());
+            let key = (name.to_owned(), spec.to_owned(), ranges.cloned());
+            let record = match registry.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let selected =
+                        select(name, &constraints, &fetch(name)?).with_context(|| {
+                            let requested = std::iter::once(spec)
+                                .chain(ranges.into_iter().flatten().map(String::as_str))
+                                .collect::<Vec<_>>()
+                                .join(" and ");
+                            format!("resolving {name} for {requested}")
+                        })?;
+                    entry.insert(selected)
+                }
+            };
+            Ok(record.clone())
+        })?;
+        // Auto-installed peers must not become explicit manifest dependencies.
+        packages.insert(String::new(), root.clone());
+        let next = peer_constraints(&packages)?;
+        if next == peers {
+            return Ok(packages);
+        }
+        peers = next;
+    }
+}
+
+pub fn update(manifest: &Value, previous: &Packages) -> Result<Packages> {
+    solve(manifest, previous, metadata)
 }
 
 pub fn outdated(root: &Path) -> Result<ExitCode> {
