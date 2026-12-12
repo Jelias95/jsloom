@@ -185,6 +185,9 @@ impl Manager {
         } else {
             bin
         };
+        if matches!(name, "bun" | "deno") {
+            crate::used_runtime(bin.ancestors().nth(2).context("missing runtime root")?);
+        }
         Ok(Self {
             bin,
             name: name.into(),

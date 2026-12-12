@@ -182,14 +182,15 @@ fn partial_ok(token: &str) -> bool {
 }
 
 fn accepts(spec: &Spec, version: &Version, lts: Option<&str>) -> bool {
-    !version.is_prerelease() && match spec {
-        Spec::Latest => true,
-        Spec::Lts(None) => lts.is_some(),
-        Spec::Lts(Some(wanted)) => lts.is_some_and(|name| {
-            name.to_ascii_lowercase().replace(' ', "-") == wanted.replace(' ', "-")
-        }),
-        Spec::Range(range) => range.satisfies(version),
-    }
+    !version.is_prerelease()
+        && match spec {
+            Spec::Latest => true,
+            Spec::Lts(None) => lts.is_some(),
+            Spec::Lts(Some(wanted)) => lts.is_some_and(|name| {
+                name.to_ascii_lowercase().replace(' ', "-") == wanted.replace(' ', "-")
+            }),
+            Spec::Range(range) => range.satisfies(version),
+        }
 }
 
 pub fn matches(spec: &str, version: &str, lts: Option<&str>) -> Result<bool> {
@@ -339,8 +340,13 @@ fn runtime_dir(home: &Path, version: &Version) -> PathBuf {
 }
 
 fn installed(home: &Path, version: &Version) -> Option<Node> {
-    let bin = runtime_dir(home, version).join("bin");
-    (bin.join("node").is_file() && bin.join("npm").is_file()).then(|| Node {
+    let dir = runtime_dir(home, version);
+    let bin = dir.join("bin");
+    if !bin.join("node").is_file() || !bin.join("npm").is_file() {
+        return None;
+    }
+    crate::used_runtime(&dir);
+    Some(Node {
         bin,
         version: version.to_string(),
     })

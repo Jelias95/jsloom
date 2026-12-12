@@ -177,13 +177,16 @@ impl Registry {
     }
 
     pub fn keep_runtime(&self, path: &Path) -> Result<()> {
-        self.conn.execute("INSERT OR IGNORE INTO kept_runtimes VALUES (?1)", [utf8_path(path)?])?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO kept_runtimes VALUES (?1)",
+            [utf8_path(path)?],
+        )?;
         Ok(())
     }
 
     pub fn kept_runtimes(&self) -> Result<HashSet<PathBuf>> {
         let mut stmt = self.conn.prepare("SELECT path FROM kept_runtimes")?;
-        let paths = stmt.query_map([], |r| r.get::<_,String>(0).map(PathBuf::from))?;
+        let paths = stmt.query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?;
         Ok(paths.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -193,15 +196,19 @@ impl Registry {
         let tx = self.conn.unchecked_transaction()?;
         {
             let mut insert = tx.prepare("INSERT OR IGNORE INTO discovered VALUES (?1)")?;
-            for root in &roots { insert.execute([utf8_path(root)?])?; }
+            for root in &roots {
+                insert.execute([utf8_path(root)?])?;
+            }
         }
         tx.commit()?;
         Ok(roots.len())
     }
 
     pub fn inventory_roots(&self) -> Result<Vec<PathBuf>> {
-        let mut stmt = self.conn.prepare("SELECT root FROM projects UNION SELECT root FROM discovered ORDER BY root")?;
-        let paths = stmt.query_map([], |r| r.get::<_,String>(0).map(PathBuf::from))?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT root FROM projects UNION SELECT root FROM discovered ORDER BY root")?;
+        let paths = stmt.query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?;
         Ok(paths.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -211,18 +218,25 @@ impl Registry {
         for root in self.inventory_roots()? {
             let entry = self.load_entry(utf8_path(&root)?)?;
             let mut item = Item {
-                node: String::new(), manager: String::new(),
+                node: String::new(),
+                manager: String::new(),
                 installed_node: entry.as_ref().map(|e| e.node.clone()),
                 installed_manager: entry.as_ref().map(|e| e.manager.clone()),
                 status: String::new(),
-                last_used: entry.as_ref().map(|e| format!("{} ({})",civil_date(e.last_used),age(e.last_used,now))).unwrap_or_else(|| "never".into()),
-                detail: String::new(), root,
+                last_used: entry
+                    .as_ref()
+                    .map(|e| age(e.last_used, now))
+                    .unwrap_or_else(|| "never".into()),
+                detail: String::new(),
+                root,
             };
             let path = &item.root;
             if missing(path) {
                 item.status = "missing".into();
                 item.detail = "Checkout absent; nv gc can forget this entry".into();
-            } else if fs::canonicalize(path).as_ref().ok() != Some(path) || !path.join("package.json").is_file() {
+            } else if fs::canonicalize(path).as_ref().ok() != Some(path)
+                || !path.join("package.json").is_file()
+            {
                 item.status = "changed".into();
                 item.detail = "Project root moved or package.json missing".into();
             } else {
@@ -230,21 +244,30 @@ impl Registry {
                     Ok(project) => {
                         let state = match entry.as_ref() {
                             Some(e) => match status(e) {
-                                state @ ("active" | "ready (pnp)") => match project.stamp(&e.node, &e.manager) {
-                                    Ok(stamp) if e.stamp.as_ref() == Some(&stamp) => state,
-                                    Ok(_) => "stale",
-                                    Err(_) => "unreadable",
-                                },
+                                state @ ("active" | "ready (pnp)") => {
+                                    match project.stamp(&e.node, &e.manager) {
+                                        Ok(stamp) if e.stamp.as_ref() == Some(&stamp) => state,
+                                        Ok(_) => "stale",
+                                        Err(_) => "unreadable",
+                                    }
+                                }
                                 state => state,
                             },
                             None if crate::has_install(path) => "unmanaged",
                             None => "discovered",
                         };
                         item.detail = match &entry {
-                            Some(e) => format!("Last sync: node@{}  {}",e.node,e.manager),
+                            Some(e) => format!(
+                                "Last sync: node@{}  {}  ({})",
+                                e.node,
+                                e.manager,
+                                civil_date(e.last_used)
+                            ),
                             None => "Not managed; run nv sync or nv run in this project".into(),
                         };
-                        if path.join(".git").is_file() { item.detail.push_str("  |  linked checkout"); }
+                        if path.join(".git").is_file() {
+                            item.detail.push_str("  |  linked checkout");
+                        }
                         item.status = state.into();
                         item.manager = project.manager;
                         item.node = project.node;
@@ -599,7 +622,11 @@ fn status(entry: &Entry) -> &'static str {
 pub fn tree_size(path: &Path) -> String {
     let (bytes, errors) = dir_alloc(path, &mut HashSet::new());
     let size = human_bytes(bytes);
-    if errors == 0 { size } else { format!("{size} (partial)") }
+    if errors == 0 {
+        size
+    } else {
+        format!("{size} (partial)")
+    }
 }
 
 /// Walk a directory without following symlinks and sum allocated bytes.

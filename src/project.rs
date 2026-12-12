@@ -26,6 +26,7 @@ pub struct Project {
 
 fn manifest(dir: &Path) -> Result<Value> {
     let path = dir.join("package.json");
+    ensure!(path.is_file(), "not a regular manifest: {}", path.display());
     serde_json::from_slice(&fs::read(&path)?).with_context(|| format!("invalid {}", path.display()))
 }
 
@@ -69,7 +70,17 @@ pub fn node_spec(dir: &Path, data: &Value) -> Result<Option<String>> {
         return Ok(Some(spec.to_owned()));
     }
     for file in [".node-version", ".nvmrc"] {
-        match fs::read_to_string(dir.join(file)) {
+        let path = dir.join(file);
+        match fs::metadata(&path) {
+            Ok(meta) => ensure!(
+                meta.is_file() && meta.len() <= 4096,
+                "expected a short version file: {}",
+                path.display()
+            ),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
+        match fs::read_to_string(path) {
             Ok(text) => {
                 let value = text
                     .lines()

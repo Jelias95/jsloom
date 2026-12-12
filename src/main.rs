@@ -1,7 +1,11 @@
+mod dashboard;
+mod discovery;
+mod gc;
 mod manager;
 mod node;
 mod project;
 mod registry;
+mod shell;
 mod tools;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,7 +18,7 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File},
-    io::Write,
+    io::{IsTerminal, Write},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{ExitCode, ExitStatus},
@@ -30,11 +34,30 @@ struct Cli {
     #[arg(long, global = true, value_parser = ["npm", "pnpm", "yarn", "bun"])]
     manager: Option<String>,
     #[command(subcommand)]
-    action: Action,
+    action: Option<Action>,
 }
 
 #[derive(Subcommand)]
 enum Action {
+    /// Discover projects without installing dependencies or adopting existing trees.
+    Scan {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long, default_value_t = 4)]
+        depth: usize,
+    },
+    /// Browse local projects (the default in a terminal).
+    Dashboard,
+    /// Print an optional POSIX shell activation: eval "$(nv env)".
+    Env {
+        #[arg(long)]
+        off: bool,
+    },
+    /// Preview unused managed runtimes, caches and missing checkouts.
+    Gc {
+        #[arg(long)]
+        apply: bool,
+    },
     /// Create a private package.json (defaults to pnpm).
     Init,
     /// Install a runtime or manager, e.g. node@22, bun@1, deno@2 or pnpm@10.
@@ -265,30 +288,113 @@ fn init(home: &Path, cwd: &Path, preferred: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn run(cli: Cli) -> Result<ExitCode> {
-    let home = env::var_os("NV_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".nv")))
-        .context("set HOME or NV_HOME")?;
+fn home() -> Result<PathBuf> {
+    let home = if let Some(path) = env::var_os("NV_HOME") {
+        PathBuf::from(path)
+    } else {
+        let user = PathBuf::from(env::var_os("HOME").context("set HOME or NV_HOME")?);
+        // Do not populate NVIDIA's ~/.nv unless it's already a v0.1 registry.
+        let previous = user.join(".nv");
+        if previous.join("registry.db").is_file() {
+            previous
+        } else {
+            env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| user.join(".local/share"))
+                .join("nv")
+        }
+    };
     ensure!(home.is_absolute(), "NV_HOME must be absolute");
     fs::create_dir_all(&home)?;
-    let home = fs::canonicalize(home)?;
+    Ok(fs::canonicalize(home)?)
+}
+
+// GC uses directory mtime for the grace period. Refresh it at most daily,
+// including for shell-only projects that have never run `nv sync`.
+fn used_runtime(dir: &Path) {
+    if let Ok(meta) = dir.symlink_metadata()
+        && meta.is_dir()
+        && let Ok(modified) = meta.modified()
+        && modified.elapsed().is_ok_and(|age| age.as_secs() >= 86_400)
+        && let Ok(file) = File::open(dir)
+    {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+}
+
+fn lease(home: &Path, collecting: bool) -> Result<File> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.join("usage.lock"))?;
+    if collecting {
+        file.try_lock()
+            .context("an nv command is active; cannot collect")?;
+    } else {
+        file.try_lock_shared().context("nv cleanup is running")?;
+    }
+    Ok(file)
+}
+
+fn run() -> Result<ExitCode> {
+    if let Some(name) = shell::invoked_as() {
+        let home = home()?;
+        let _usage = lease(&home, false)?;
+        return shell::dispatch(&home, name);
+    }
+    let cli = Cli::parse();
+    let action = cli.action.unwrap_or(Action::Dashboard);
+    let home = home()?;
     if let Some(dir) = cli.directory {
         env::set_current_dir(dir)?;
     }
     let cwd = env::current_dir()?;
     let preferred = cli.manager.as_deref();
     let find = || Project::find(&cwd, preferred);
+    let _usage = match action {
+        Action::Dashboard
+        | Action::List
+        | Action::Storage
+        | Action::Doctor { .. }
+        | Action::Info => None,
+        _ => Some(lease(&home, matches!(action, Action::Gc { apply: true }))?),
+    };
     let db = Registry::open(&home)?;
-    match &cli.action {
+    match &action {
+        Action::Scan { path, depth } => {
+            let found = db.discover(path, *depth)?;
+            println!("Found {found} project(s) under {}", path.display());
+            db.list()?;
+        }
+        Action::Dashboard => {
+            db.discover(&cwd, 4)?;
+            if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
+                dashboard::run(&db)?;
+            } else {
+                db.list()?;
+            }
+        }
+        Action::Env { off } => shell::env_script(&home, *off)?,
+        Action::Gc { apply } => {
+            discovery::abandoned(&db.inventory_roots()?)?;
+            gc::collect(&home, &db, *apply)?;
+            db.clean(true, None, *apply)?;
+        }
         Action::Init => init(&home, &cwd, preferred)?,
         Action::Install { spec } => {
             if let Some(version) = spec.strip_prefix("node@") {
                 let node = node::ensure(&home, version)?;
+                db.keep_runtime(node.bin.parent().context("missing runtime root")?)?;
                 println!("node@{} {}", node.version, node.bin.display());
             } else {
                 let node = node::ensure(&home, "lts/*")?;
                 let pm = Manager::ensure(&home, &node, spec)?;
+                if matches!(pm.name.as_str(), "deno" | "bun") {
+                    db.keep_runtime(pm.bin.ancestors().nth(2).context("missing runtime root")?)?;
+                }
                 println!("{} {}", pm.id, pm.bin.display());
             }
         }
@@ -302,16 +408,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
             writeln!(temp, "{}", node.version)?;
             temp.persist(root.join(".node-version"))?;
             println!("Pinned node@{} in {}", node.version, root.display());
+            db.keep_runtime(node.bin.parent().context("missing runtime root")?)?;
         }
         Action::Node { .. } | Action::X { .. } | Action::Tool { .. } => {
-            let spec = if cwd.ancestors().any(|p| p.join("package.json").is_file()) {
-                find()?.node
-            } else {
-                project::node_spec(&cwd, &serde_json::Value::Null)?
-                    .unwrap_or_else(|| "lts/*".into())
-            };
+            let (spec, _) = shell::selection(&cwd, preferred)?;
             let node = node::ensure(&home, &spec)?;
-            match &cli.action {
+            match &action {
                 Action::Node { args } => {
                     return Ok(exit(
                         manager::command(&home, &node, &node.bin, "node")?
@@ -333,7 +435,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 _ => unreachable!(),
             }
         }
-        Action::List => db.list()?,
+        Action::List => {
+            if db.inventory_roots()?.is_empty() {
+                db.discover(&cwd, 4)?;
+            }
+            db.list()?;
+        }
         Action::Storage => db.storage()?,
         Action::Sleep { path, apply } => {
             let target = path
@@ -355,11 +462,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     if *all {
                         ensure!(p.root == root, "registered root is missing or moved");
                     }
-                    if matches!(cli.action, Action::Doctor { .. }) {
+                    if matches!(action, Action::Doctor { .. }) {
                         inspect(&db, &p, true)?;
                     } else {
                         println!("{}", p.root.display());
-                        failed |= execute(&home, &db, &p, &cli.action)? != ExitCode::SUCCESS;
+                        failed |= execute(&home, &db, &p, &action)? != ExitCode::SUCCESS;
                     }
                     Ok(())
                 });
@@ -372,13 +479,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
-        _ => return execute(&home, &db, &find()?, &cli.action),
+        _ => return execute(&home, &db, &find()?, &action),
     }
     Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    match run() {
         Ok(status) => status,
         Err(err) => {
             eprintln!("nv: {err:#}");
