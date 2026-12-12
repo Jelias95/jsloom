@@ -45,7 +45,8 @@ struct Entry {
 
 impl Registry {
     pub fn open(home: &Path) -> Result<Self> {
-        fs::create_dir_all(home).with_context(|| format!("creating nv home {}", home.display()))?;
+        fs::create_dir_all(home)
+            .with_context(|| format!("creating JSLoom home {}", home.display()))?;
         let home = fs::canonicalize(home)
             .with_context(|| format!("resolving JSLoom home {}", home.display()))?;
         let conn = Connection::open(home.join(DB_NAME))

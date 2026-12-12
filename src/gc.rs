@@ -402,7 +402,10 @@ fn tree_idle(root: &Path, now: SystemTime) -> bool {
         }
         // Our own markers are read during classification, so only their
         // mtime counts. Directory atimes are refreshed by the walk itself.
-        let marker = matches!(entry.file_name().to_str(), Some(".nv.json" | ".nv-version"));
+        let marker = matches!(
+            entry.file_name().to_str(),
+            Some(".jsloom.json" | ".jsloom-version")
+        );
         let idle = if meta.is_dir() || marker {
             modified_before(&meta, now)
         } else {
@@ -597,7 +600,10 @@ mod tests {
         fs::create_dir_all(dir.join("bin"))?;
         fs::write(dir.join("bin/node"), b"x")?;
         fs::write(dir.join("bin/npm"), b"x")?;
-        fs::write(dir.join(".nv.json"), r#"{"version":"20.11.0","lts":null}"#)?;
+        fs::write(
+            dir.join(".jsloom.json"),
+            r#"{"version":"20.11.0","lts":null}"#,
+        )?;
         std::os::unix::fs::symlink(outside.path(), home.path().join("runtimes"))?;
         let db = Registry::open(home.path())?;
         collect_at(home.path(), &db, true, future())?;
@@ -665,7 +671,10 @@ mod tests {
         let unused = make("2", "2.0.0", 'b');
         let unresolved = make("nightly", "3.1.0", 'c');
         let mismatched = make("4", "4.0.0", 'd');
-        fs::write(mismatched.join("node_modules/.bin/.nv-version"), "9.9.9")?;
+        fs::write(
+            mismatched.join("node_modules/.bin/.jsloom-version"),
+            "9.9.9",
+        )?;
 
         let db = Registry::open(home.path())?;
         db.keep_runtime(&fs::canonicalize(&used)?)?;

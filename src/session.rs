@@ -24,7 +24,8 @@ pub fn lease(home: &Path, collecting: bool) -> Result<File> {
         file.try_lock()
             .context("a jsl command is active; cannot collect")?;
     } else {
-        file.try_lock_shared().context("nv cleanup is running")?;
+        file.try_lock_shared()
+            .context("JSLoom cleanup is running")?;
     }
     Ok(file)
 }
