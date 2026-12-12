@@ -36,7 +36,7 @@ class State:
             others = set(self.actors[:i] + self.actors[i + 1 :])
             exclusive = not others.intersection(WRITE | {P.RUN})
 
-            def move(target, ready=self.ready):
+            def move(target, ready=self.ready, i=i):
                 actors = list(self.actors)
                 actors[i] = target
                 return f"{i}:{target.name}", State(tuple(actors), ready)

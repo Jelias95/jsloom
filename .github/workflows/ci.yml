@@ -16,4 +16,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: cargo build --locked && python3 tests/agents.py
+      - run: cargo build --locked
+      - run: python3 tests/agents.py
+      - run: python3 -B tests/native.py

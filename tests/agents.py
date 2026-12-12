@@ -13,7 +13,7 @@ NV = Path(os.environ.get("NV_BIN", "target/debug/nv")).resolve()
 REPO = Path(__file__).resolve().parents[1]
 
 
-class AgentTests(unittest.TestCase):
+class ProjectCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -40,6 +40,24 @@ class AgentTests(unittest.TestCase):
         )
         (self.app / ".node-version").write_text(self.version)
         self.manifest = self.app / "package.json"
+
+    def nv(self, *args, cwd=None, code=0):
+        result = sp.run(
+            [NV, *args],
+            check=False,
+            cwd=cwd or self.app,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        self.assertEqual(result.returncode, code, result.stderr)
+        return result
+
+
+class AgentTests(ProjectCase):
+    def setUp(self):
+        super().setUp()
         self.manifest.write_text(
             json.dumps(
                 {
@@ -69,19 +87,6 @@ class AgentTests(unittest.TestCase):
             "#!/usr/bin/env node\nconsole.log(process.pid);process.stdin.resume();\n"
         )
         script.chmod(0o755)
-
-    def nv(self, *args, cwd=None, code=0):
-        result = sp.run(
-            [NV, *args],
-            check=False,
-            cwd=cwd or self.app,
-            env=self.env,
-            capture_output=True,
-            text=True,
-            timeout=45,
-        )
-        self.assertEqual(result.returncode, code, result.stderr)
-        return result
 
     def test_concurrent_cold_start_and_stale_guard(self):
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
