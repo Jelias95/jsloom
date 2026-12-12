@@ -192,6 +192,35 @@ class NativeTests(ProjectCase):
                 self.assertFalse(self.modules.exists())
                 self.nv("migrate", "--rollback")
 
+    def test_verified_preview_rejects_unreported_build_before_migration(self):
+        self.fixture(extra={"binding.gyp": "{}"})
+        self.nv("migrate", "--dry-run")
+        self.nv("migrate", "--verify", code=1)
+        self.assertFalse(self.lock.exists())
+        self.assertFalse(self.modules.exists())
+
+    def test_verified_exports_round_trip_without_changing_source(self):
+        self.fixture()
+        self.nv("migrate", "--verify")
+        original = self.lock.read_bytes()
+        for target in ["npm", "pnpm", "yarn"]:
+            with self.subTest(target=target):
+                dest = self.base / target
+                dest.mkdir()
+                shutil.copy(self.manifest, dest)
+                self.nv("export", "--manager", target, "--output-dir", dest)
+                report = json.loads(
+                    self.nv(
+                        "migrate", "--dry-run", "--verify", "--json", cwd=dest
+                    ).stdout
+                )
+                self.assertTrue(report["verified"])
+                self.assertEqual(report["active_packages"], 1)
+                self.assertFalse((dest / "nv.lock").exists())
+        self.assertEqual(original, self.lock.read_bytes())
+        self.nv("migrate", "--rollback")
+        self.assertFalse(self.lock.exists())
+
     def test_native_init_script_order_export_and_no_clobber(self):
         self.nv("init", "--native")
         data = json.loads(self.manifest.read_text())

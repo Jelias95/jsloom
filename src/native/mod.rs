@@ -6,6 +6,7 @@ mod resolve;
 mod store;
 #[cfg(test)]
 mod tests;
+mod yarn;
 
 use crate::{manager, node::Node, project::Project};
 use anyhow::{Context, Result, ensure};
@@ -94,6 +95,7 @@ fn manifest(root: &Path) -> Result<Value> {
         ".pnpmfile.cjs",
         "pnpm-workspace.yaml",
         "bunfig.toml",
+        ".yarnrc",
         ".yarnrc.yml",
         ".npm-extension.json",
         ".npm-extension.yaml",

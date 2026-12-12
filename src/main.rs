@@ -261,16 +261,32 @@ fn run() -> Result<ExitCode> {
         Action::Migrate {
             dry_run,
             rollback,
+            verify,
             json,
         } => {
             let project = find()?;
             let _guard = project_lock(&home, &project.root)?;
-            native::migrate(&project.root, &db, *dry_run, *rollback, *json)?;
+            native::migrate(
+                &project.root,
+                &db,
+                *dry_run,
+                *rollback,
+                *json,
+                verify.then_some(home.as_path()),
+            )?;
         }
-        Action::Export { dry_run } => {
+        Action::Export {
+            dry_run,
+            output_dir,
+        } => {
             let project = Project::find(&cwd, None)?;
             let _guard = project_lock(&home, &project.root)?;
-            native::export(&project.root, preferred.unwrap_or("npm"), *dry_run)?;
+            native::export(
+                &project.root,
+                preferred.unwrap_or("npm"),
+                *dry_run,
+                output_dir.as_deref().unwrap_or(&project.root),
+            )?;
         }
         Action::Install { spec } => {
             if let Some(version) = spec.strip_prefix("node@") {

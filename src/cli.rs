@@ -47,6 +47,9 @@ pub enum Action {
         dry_run: bool,
         #[arg(long)]
         rollback: bool,
+        /// Also fetch and stage locked packages outside the checkout. Runs no hooks.
+        #[arg(long, conflicts_with = "rollback")]
+        verify: bool,
         #[arg(long)]
         json: bool,
     },
@@ -54,6 +57,9 @@ pub enum Action {
     Export {
         #[arg(long)]
         dry_run: bool,
+        /// Write into an existing directory instead of the project root.
+        #[arg(long)]
+        output_dir: Option<PathBuf>,
     },
     /// Install a runtime or manager, e.g. node@22, bun@1, deno@2 or pnpm@10.
     Install { spec: String },

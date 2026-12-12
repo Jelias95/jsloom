@@ -20,7 +20,7 @@ Existing projects stay in **compatibility mode**: no nv manifest, extra lockfile
 Linux/WSL2 with glibc, `curl`, `tar`, gzip and CA certificates. The release binary is for x86-64, built on Ubuntu 24.04. Linux arm64 is supported in source but untested.
 
 ```sh
-gh release download v0.6.0 -R Jelias95/nv -p nv-linux-x86_64
+gh release download v0.7.0 -R Jelias95/nv -p nv-linux-x86_64
 install -Dm755 nv-linux-x86_64 ~/.local/bin/nv
 nv --version
 ```
@@ -44,7 +44,8 @@ nv node -p 'require("is-odd")(3)'
 
 ```sh
 nv migrate --dry-run --json     # local graph checks only; no downloads or checkout writes
-nv migrate                      # create nv.lock; leave manifest and original lock untouched
+nv migrate --dry-run --verify   # also fetch and check active archives outside the checkout
+nv migrate --verify             # check archives before creating nv.lock
 nv sync                         # verify archives and install the selected graph
 nv run --no-sync test
 nv migrate --rollback --dry-run
@@ -52,11 +53,11 @@ nv migrate --rollback           # remove only the unmodified imported lock
 nv sync                         # prepare the original manager's installation
 ```
 
-Preview validates versions, edges, platform constraints, registry locations and integrity metadata. It cannot inspect archive contents. If `move_node_modules` is true, move the unmanaged tree aside before native sync; nv will not replace it. A new worktree avoids that step. Native installs use a staging directory and exchange files only after validation. Each exchange is atomic on supported Linux filesystems; the entire multi-file update is **not** crash-atomic.
+Preview validates versions, edges, platform constraints, registry locations and integrity metadata. With `--verify` it also populates the cache, extracts active packages in a temporary directory and checks bin links, hooks and dependencies without running project code. If `move_node_modules` is true, move the unmanaged tree aside before native sync; nv will not replace it. A new worktree avoids that step. Native installs use a staging directory and exchange files only after validation. Each exchange is atomic on supported Linux filesystems; the entire multi-file update is **not** crash-atomic.
 
-Rollback checks the original lock digest and reconstructed graph. It refuses to discard a changed graph, restore a different source lock, or undo native dependency edits. Use version control to retain both inputs before making changes. `nv export --manager npm` and `nv export --manager pnpm` create new lockfiles, never overwrite existing files or switch backends. Export to a clean branch or directory with no conflicting manager lockfiles. Preview with `--dry-run`.
+Rollback checks the original lock digest and reconstructed graph. It refuses to discard a changed graph, restore a different source lock, or undo native dependency edits. Use version control to retain both inputs before making changes. `nv export --manager pnpm --output-dir ../target` creates a lockfile in an existing directory. Export supports npm, pnpm and Yarn Classic, never overwrites a file and never switches backends. Omit `--output-dir` to use the project root. Preview with `--dry-run`.
 
-Supported import formats: npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, and flat text Bun v1/v2. Use compatibility mode for Yarn, binary Bun locks, workspace graphs, private registries, custom manager configuration, aliases, patches, Git/file dependencies, install hooks and native builds.
+Supported import formats: npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, Yarn Classic v1 registry locks with strong integrity hashes, and flat text Bun v1/v2. Use compatibility mode for modern Yarn, binary Bun locks, workspace graphs, private registries, custom manager configuration, aliases, patches, Git/file dependencies, install hooks and native builds.
 
 Native resolution intersects peer ranges, reuses compatible locked versions, otherwise chooses the highest common stable host. Required peers can be added to the graph without rewriting your direct dependencies. Optional peers constrain an installed host but do not create one. Private child packages cannot supply a peer. Conflicts, incompatible nested contexts or a nonconverging graph stop installation; this is not full npm backtracking.
 

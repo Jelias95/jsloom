@@ -81,9 +81,9 @@ fn import(root: &Path, manifest: &Value) -> Result<Lock> {
         "package-lock.json" | "npm-shrinkwrap.json" => npm(&bytes)?,
         "pnpm-lock.yaml" => pnpm::import(&bytes, manifest)?,
         "bun.lock" => bun(&bytes)?,
+        "yarn.lock" => super::yarn::import(&bytes, manifest)?,
         _ => bail!("cannot safely translate {source}; keep using compatibility mode"),
     };
-    graph::validate(manifest, &packages)?;
     let origin = Origin {
         file: source.to_owned(),
         sha256: format!("{:x}", Sha256::digest(&bytes)),
@@ -101,6 +101,7 @@ pub fn migrate(
     dry_run: bool,
     rollback: bool,
     machine: bool,
+    verify_home: Option<&Path>,
 ) -> Result<()> {
     let path = root.join(LOCK);
     ensure!(
@@ -114,9 +115,26 @@ pub fn migrate(
     let manifest = super::manifest(root)?;
     let original = import(root, &manifest)?;
     let origin = original.origin.as_ref().unwrap();
+    let active = graph::validate(&manifest, &original.packages)?;
+    if let Some(home) = verify_home {
+        let stage = tempfile::tempdir()?;
+        super::store::materialize(
+            home,
+            &original.packages,
+            &active,
+            stage.path(),
+            false,
+            false,
+        )?;
+        ensure!(
+            super::manifest(root)? == manifest
+                && format!("{:x}", Sha256::digest(read(root, &origin.file)?)) == origin.sha256,
+            "migration inputs changed during verification"
+        );
+    }
     let move_modules = !rollback && super::install::unmanaged(root, db)?;
     let (from, to) = if rollback {
-        let current = load(root)?;
+        let current = super::read_lock(root)?;
         ensure!(
             current == original,
             "migration has changed; refusing to discard native edits"
@@ -134,7 +152,7 @@ pub fn migrate(
     let count = original.packages.len() - 1;
     if machine {
         crate::json(
-            &json!({"root":root,"dry_run":dry_run,"from":from,"to":to,"packages":count,"source_sha256":origin.sha256,"move_node_modules":move_modules}),
+            &json!({"root":root,"dry_run":dry_run,"from":from,"to":to,"packages":count,"active_packages":active.len(),"verified":verify_home.is_some(),"source_sha256":origin.sha256,"move_node_modules":move_modules}),
         )?;
     } else {
         println!(
@@ -146,6 +164,12 @@ pub fn migrate(
                 "run nv sync to prepare dependencies"
             }
         );
+        if verify_home.is_some() {
+            println!(
+                "Verified {} active packages without running scripts.",
+                active.len()
+            );
+        }
         if move_modules {
             println!(
                 "Move unmanaged node_modules aside before native sync; nv will not replace it."
@@ -155,7 +179,7 @@ pub fn migrate(
     Ok(())
 }
 
-pub fn export(root: &Path, manager: &str, dry_run: bool) -> Result<()> {
+pub fn export(root: &Path, manager: &str, dry_run: bool, destination: &Path) -> Result<()> {
     let lock = load(root)?;
     let (file, bytes) = match manager {
         "npm" => (
@@ -163,9 +187,11 @@ pub fn export(root: &Path, manager: &str, dry_run: bool) -> Result<()> {
             super::encode(&json!({"lockfileVersion":3,"requires":true,"packages":lock.packages}))?,
         ),
         "pnpm" => ("pnpm-lock.yaml", pnpm::export(&lock.packages)?),
-        _ => bail!("choose --manager npm or --manager pnpm for export"),
+        "yarn" => ("yarn.lock", super::yarn::export(&lock.packages)?),
+        _ => bail!("choose --manager npm, pnpm or yarn for export"),
     };
-    let path = root.join(file);
+    ensure!(destination.is_dir(), "output directory must exist");
+    let path = destination.join(file);
     ensure!(
         !path.try_exists()? && !path.is_symlink(),
         "{file} already exists; refusing to overwrite it"
@@ -173,6 +199,7 @@ pub fn export(root: &Path, manager: &str, dry_run: bool) -> Result<()> {
     if !dry_run {
         write_new(&path, &bytes)?;
     }
+    let file = path.display();
     println!(
         "{} {file} ({} packages)",
         if dry_run { "Would write" } else { "Wrote" },
