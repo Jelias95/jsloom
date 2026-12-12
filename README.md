@@ -7,8 +7,10 @@ cd ~/repos
 nv                       # read-only browser of projects in this directory and your inventory
 cd path/to/trusted-checkout
 nv info                  # inspect selection; no downloads
+nv run                   # list this package's scripts without installing anything
 nv run dev               # provision Node + manager, sync if needed, run package script
 nv run test -- --help    # pass flags through to the script
+nv exec tsc --noEmit     # use the project's installed CLI, not a global or npm exec
 ```
 
 No `nv` manifest, extra project lockfile or migration. `nv` delegates installation to the project's package manager. **Run commands only in trusted projects.** Installation and scripts can execute code, use registry credentials and change files just as they would when run directly. Discovery never installs packages. nv doesn't sandbox commands or change your shell unless you opt in.
@@ -18,7 +20,7 @@ No `nv` manifest, extra project lockfile or migration. `nv` delegates installati
 Linux/WSL2 with glibc, `curl`, `tar`, gzip and CA certificates. The release binary is for x86-64, built on Ubuntu 24.04. Linux arm64 is supported in source but untested.
 
 ```sh
-gh release download v0.2.0 -R Jelias95/nv -p nv-linux-x86_64
+gh release download v0.3.0 -R Jelias95/nv -p nv-linux-x86_64
 install -Dm755 nv-linux-x86_64 ~/.local/bin/nv
 nv --version
 ```
@@ -27,9 +29,25 @@ Alternatively, with Rust 1.89+ and a C compiler for bundled SQLite, run `cargo i
 
 ## Discovery and dashboard
 
-Run `nv` or `nv dashboard` in your projects directory. It scans four directory levels, merges the results into the local inventory and opens a terminal browser. When piped it prints the table instead. `nv scan ~/code --depth 6` adds another tree. Symlinked directories, dependency trees, common build outputs and hidden directories except `.worktrees` are skipped. Workspace members share a root.
+Run `nv` or `nv dashboard` in your projects directory. It draws the cached inventory first, then discovers projects and checks their state in the background. Piping prints a live table instead. `nv scan ~/code --depth 6` prints only the results of that scan and remembers them for `nv list`. Discovery skips symlinked directories, dependency trees, common build outputs and hidden directories except `.worktrees`. Validated Git worktrees are also searched, including those outside the starting directory or in hidden directories. The default depth is four.
 
-Use **↑/↓** or **j/k** to select, **/** to filter, **Enter** to finish filtering or measure the selected `node_modules`, **r** to refresh inventory state, and **q** to quit. A malformed project appears as `invalid` with an explanation. Existing installs are `unmanaged` until you use `nv sync`, `nv run` or a dependency edit. Scanning alone never authorizes deletion or adds projects to `nv outdated --all`.
+Use **j/k** or arrows to move, **/** to filter by path, branch, status or version, **s** to sort, and **w**, **b** or **v** to narrow to the selected repository, branch or Node selection. **Enter** finishes a filter or measures the selected `node_modules`. **Esc** clears filters, **r** rescans, **c** exits and prints a quoted `cd` command, **q** quits. A malformed project appears as `invalid` with an explanation. Existing installs remain `unmanaged` until nv synchronizes them. Scanning never authorizes deletion or adds projects to `nv outdated --all`.
+
+## Worktrees and automation
+
+```sh
+nv worktrees --json                      # this Git repository, from any checkout
+nv -C ../feature/packages/ui info --json # root, package, pins, scripts, status, checkout
+nv -C ../feature run test                # provision and sync on demand
+nv -C ../feature exec --no-sync tsc -v   # fail instead of provisioning or syncing
+nv -C ../feature run --no-sync build
+nv doctor --all --json                   # nonzero if a managed environment needs attention
+nv list --cached --json                  # registry only; not a readiness check
+```
+
+`scan`, `worktrees` and `list` emit arrays with `--json`. Live rows include `checkout` (root, common Git directory, branch or null for detached HEAD, and `linked`) when known. `worktrees --depth N` lists **projects**, not empty checkouts. Cached rows have status `cached`, no live checkout data and the last installed versions where available. Last-use timestamps are Unix seconds or null; updates are coalesced for five minutes, with a matching grace period on positive inactivity thresholds.
+
+Concurrent `run` and `exec` launches in a shared checkout serialize preparation, then run together. An install, edit or sleep needs exclusive access and fails if scripts are active. Use separate worktrees for tasks that write to the same build outputs. nv replaces itself with the launched program, passing its locks through execution. External commands and programs that close inherited file descriptors are not protected. `--no-sync` requires installed tools and an up-to-date nv stamp; it doesn't prevent a script or manager from accessing the network. `exec` searches local `.bin` directories up to the workspace root, or delegates to Yarn's binary-only runner for modern PnP. Unlike `nv x`, it never requests a standalone package.
 
 ## Optional shell activation
 
@@ -49,7 +67,7 @@ nv init                       # create a private package.json, pin pnpm by defau
 nv --manager npm init         # choose npm in a different, empty directory
 nv pin node@24                # resolve and write an exact .node-version
 nv install node@22            # prefetch without changing a project
-nv node -p process.version    # managed Node, without dependency sync
+nv node -p process.execPath   # see the selected runtime without syncing
 nv sync                       # explicitly ask the manager to install
 nv add zod
 nv add -D typescript
@@ -64,9 +82,10 @@ Add the nv data directory's `bin` subdirectory to PATH if you want installed too
 
 ## Selection and synchronization
 
-- Node: package.json `devEngines.runtime` or `engines.runtime` for Node, `.node-version`, `.nvmrc`, `volta.node`, then ancestor version files up to the Git boundary, `engines.node`, or `lts/*`. The highest matching installed stable version wins. Otherwise nv fetches the official Node index, verifies the archive against its SHA-256 manifest over HTTPS, and publishes the install atomically. Use an exact pin for reproducible selection.
+- Node selection: package.json `devEngines.runtime` or `engines.runtime` for Node, `.node-version`, `.nvmrc`, `volta.node`, then ancestor version files up to the Git boundary, `engines.node`, or `lts/*`. Use an exact pin for reproducible selection.
+- nv prefers a matching managed Node, then the highest compatible official distribution under fnm, nvm, `/usr/local` or `/usr`. This requires the release header and bundled npm layout. nv doesn't run PATH shims to identify Node, copy external installations or collect them. Set `NV_MANAGED_ONLY=1` to opt out. `nv install node@…` and isolated tool launchers always use managed Node. If needed, nv fetches the official Node index, verifies the archive against its SHA-256 manifest over HTTPS, and publishes the install atomically.
 - Manager: `packageManager` or an unambiguous npm, pnpm, Yarn or Bun lockfile. Multiple managers conflict rather than silently migrating a checkout. `--manager` selects an unpinned project. Without a signal existing projects use bundled npm. Unpinned pnpm uses 10, Bun uses 1, Yarn uses 1 or 4 based on the lock/config. Manager pins must be numeric; URL pins are not supported. Bootstrap uses npm with lifecycle scripts disabled. Project installs use the manager's own script policy.
-- `nv run` hashes manifests, lockfiles, selected configuration, runtime and manager versions. A missing or changed installation triggers synchronization. `nv sync` forces an install if you suspect partial damage. A project lock covers the command, so concurrent mutations, sleep and other nv runs in the same checkout fail as busy. Separate worktrees have independent locks.
+- `nv run` and `nv exec` hash manifests, lockfiles, selected configuration, runtime and manager versions. Common workspace patterns like `packages/*` visit member directories directly. Complex globs use conservative recursive discovery and can include extra nested packages. A missing or changed installation triggers synchronization. `nv sync` forces an install if you suspect partial damage.
 - A fresh locked npm checkout uses `npm ci`; an existing install uses `npm install` to avoid deleting the whole tree. This may update the lockfile. Other locked installs use frozen/immutable mode. Manager-specific constraints still apply: CI may reject creating a new Yarn lockfile, and modern Yarn has no native `outdated`. For tools incompatible with Yarn PnP, set `nodeLinker: node-modules` in the project's `.yarnrc.yml` if the team agrees.
 
 ## Local inventory and cleanup
@@ -96,6 +115,10 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
+NV_BIN=target/release/nv python3 tests/agents.py
+python3 bench/launch.py --binary target/release/nv --projects 100 --runs 21
 ```
+
+The integration suite uses Python 3, Git and a real Node distribution with npm. The benchmark times warm CLI launches in disposable directories, reporting medians and p95. Add `--baseline /path/to/older/nv` to interleave versions with direct Node and npm. Initial setup may download a runtime. These measurements include process startup and the probe, not cold installation time.
 
 For manual checks, set `NV_HOME` to an isolated absolute directory and use a disposable checkout. Check first run, warm run, `nv sleep --apply`, and restoration; confirm the lockfile and script exit status for the manager under test.
