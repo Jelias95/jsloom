@@ -215,6 +215,34 @@ class NativeTests(ProjectCase):
         self.assertFalse(self.lock.exists())
         self.assertFalse(self.modules.exists())
 
+    def test_bun_optional_peer_can_be_absent_but_required_peer_cannot(self):
+        self.fixture()
+        packages = json.loads(self.source.read_text())["packages"]
+        self.source.unlink()
+        metadata = {"peerDependencies": {"@sample/server": "^2.4.0"}}
+        bun = {
+            "lockfileVersion": 2,
+            "workspaces": {"": packages[""]},
+            "packages": {
+                "@sample/tool": [
+                    "@sample/tool@1.2.3",
+                    "",
+                    metadata,
+                    packages["node_modules/@sample/tool"]["integrity"],
+                ]
+            },
+        }
+        source = self.app / "bun.lock"
+        source.write_text(json.dumps(bun))
+        self.assertIn("missing @sample/server", self.nv("migrate", code=1).stderr)
+        metadata["optionalPeers"] = ["@sample/server"]
+        source.write_text(json.dumps(bun))
+        self.nv("migrate", "--verify")
+        self.nv("sync", "--offline")
+        self.assertEqual(self.nv("exec", "--no-sync", "hello").stdout.strip(), "[]")
+        self.nv("migrate", "--rollback")
+        self.assertFalse(self.lock.exists())
+
     def test_verified_exports_round_trip_without_changing_source(self):
         self.fixture()
         self.nv("migrate", "--verify")

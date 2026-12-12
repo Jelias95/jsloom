@@ -20,7 +20,7 @@ Existing projects stay in **compatibility mode**: no nv manifest, extra lockfile
 Linux/WSL2 with glibc, `curl`, `tar`, gzip and CA certificates. The release binary is for x86-64, built on Ubuntu 24.04. Linux arm64 is supported in source but untested.
 
 ```sh
-gh release download v1.0.0 -R Jelias95/nv -p nv-linux-x86_64
+gh release download v1.0.1 -R Jelias95/nv -p nv-linux-x86_64
 install -Dm755 nv-linux-x86_64 ~/.local/bin/nv
 nv --version
 ```
@@ -57,7 +57,7 @@ Preview validates versions, edges, platform constraints, registry locations and 
 
 Rollback checks the original lock digest and reconstructed graph. It refuses to discard a changed graph, restore a different source lock, or undo native dependency edits. Use version control to retain both inputs before making changes. `nv export --manager pnpm --output-dir ../target` creates a lockfile in an existing directory. Export supports npm, pnpm and Yarn Classic, never overwrites a file and never switches backends. Omit `--output-dir` to use the project root. Preview with `--dry-run`.
 
-Supported import formats: npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, Yarn Classic v1 registry locks with strong integrity hashes, and flat text Bun v1/v2. Use compatibility mode for modern Yarn, binary Bun locks, workspace graphs, private registries, custom manager configuration, aliases, patches, Git/file dependencies, install hooks and native builds.
+Supported import formats: npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, Yarn Classic v1 registry locks with strong integrity hashes, and flat text Bun v1/v2 including `optionalPeers`. Use compatibility mode for modern Yarn, binary Bun locks, workspace graphs, private registries, custom manager configuration, aliases, patches, Git/file dependencies, install hooks and native builds.
 
 Native resolution intersects peer ranges, reuses compatible locked versions, otherwise chooses the highest common stable host. Required peers can be added to the graph without rewriting your direct dependencies. Optional peers constrain an installed host but do not create one. Private child packages cannot supply a peer. Conflicts, incompatible nested contexts or a nonconverging graph stop installation; this is not full npm backtracking.
 

@@ -17,6 +17,32 @@ fn npm(bytes: &[u8]) -> Result<Packages> {
     )?)
 }
 
+fn bun_peers(record: &mut Value) -> Result<()> {
+    let fields = record.as_object_mut().context("invalid Bun metadata")?;
+    let Some(peers) = fields.remove("optionalPeers") else {
+        return Ok(());
+    };
+    for peer in peers.as_array().context("invalid Bun optionalPeers")? {
+        let name = peer.as_str().context("invalid optional peer name")?;
+        ensure!(
+            record["peerDependencies"][name].is_string(),
+            "undeclared optional peer {name}"
+        );
+        if record["peerDependenciesMeta"][name]["optional"] == true {
+            continue;
+        }
+        ensure!(
+            record
+                .get("peerDependenciesMeta")
+                .is_none_or(Value::is_object)
+                && record["peerDependenciesMeta"].get(name).is_none(),
+            "conflicting optional peer metadata for {name}"
+        );
+        record["peerDependenciesMeta"][name] = json!({"optional":true});
+    }
+    Ok(())
+}
+
 fn bun(bytes: &[u8]) -> Result<Packages> {
     let mut lock: Value = serde_yaml_ng::from_slice(bytes)?;
     ensure!(
@@ -32,10 +58,11 @@ fn bun(bytes: &[u8]) -> Result<Packages> {
     ] {
         ensure!(lock.get(field).is_none(), "unsupported Bun {field}");
     }
-    let root = lock["workspaces"]
-        .get("")
+    let mut root = lock["workspaces"]
+        .get_mut("")
         .context("missing Bun root")?
-        .clone();
+        .take();
+    bun_peers(&mut root)?;
     let mut packages = Packages::from([(String::new(), root)]);
     for (name, tuple) in lock["packages"]
         .as_object_mut()
@@ -56,6 +83,7 @@ fn bun(bytes: &[u8]) -> Result<Packages> {
             "unsupported Bun package {name}"
         );
         let mut record = tuple[2].take();
+        bun_peers(&mut record)?;
         record["resolved"] = super::store::url(name, &version).into();
         record["version"] = version.into();
         record["integrity"] = tuple[3].take();
