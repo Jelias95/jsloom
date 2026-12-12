@@ -3,25 +3,44 @@
 Run an existing JavaScript project with its own Node version and package manager. One Rust executable; no shell hooks, daemon, global Node installation or new project file required.
 
 ```sh
+cd ~/repos
+nv                       # read-only browser of projects in this directory and your inventory
 cd path/to/trusted-checkout
 nv info                  # inspect selection; no downloads
 nv run dev               # provision Node + manager, sync if needed, run package script
 nv run test -- --help    # pass flags through to the script
 ```
 
-`nv` delegates installation to the project's package manager. **Use trusted projects and packages only.** Installation and scripts can execute code, use registry credentials and change files just as they would when run directly. `nv` doesn't sandbox them or replace your shell's `node`, fnm or nvm.
+No `nv` manifest, extra project lockfile or migration. `nv` delegates installation to the project's package manager. **Run commands only in trusted projects.** Installation and scripts can execute code, use registry credentials and change files just as they would when run directly. Discovery never installs packages. nv doesn't sandbox commands or change your shell unless you opt in.
 
 ## Install
 
 Linux/WSL2 with glibc, `curl`, `tar`, gzip and CA certificates. The release binary is for x86-64, built on Ubuntu 24.04. Linux arm64 is supported in source but untested.
 
 ```sh
-gh release download v0.1.0 -R Jelias95/nv -p nv-linux-x86_64
+gh release download v0.2.0 -R Jelias95/nv -p nv-linux-x86_64
 install -Dm755 nv-linux-x86_64 ~/.local/bin/nv
 nv --version
 ```
 
 Alternatively, with Rust 1.89+ and a C compiler for bundled SQLite, run `cargo install --locked --path .`. Keep the installation directory on PATH. On WSL, keep your repositories and caches on the Linux filesystem.
+
+## Discovery and dashboard
+
+Run `nv` or `nv dashboard` in your projects directory. It scans four directory levels, merges the results into the local inventory and opens a terminal browser. When piped it prints the table instead. `nv scan ~/code --depth 6` adds another tree. Symlinked directories, dependency trees, common build outputs and hidden directories except `.worktrees` are skipped. Workspace members share a root.
+
+Use **↑/↓** or **j/k** to select, **/** to filter, **Enter** to finish filtering or measure the selected `node_modules`, **r** to refresh inventory state, and **q** to quit. A malformed project appears as `invalid` with an explanation. Existing installs are `unmanaged` until you use `nv sync`, `nv run` or a dependency edit. Scanning alone never authorizes deletion or adds projects to `nv outdated --all`.
+
+## Optional shell activation
+
+```sh
+eval "$(nv env)"          # current Bash or Zsh session
+cd ~/code/app
+node -v                   # follows existing pins, even in a subdirectory
+eval "$(nv env --off)"    # remove nv's shims from PATH
+```
+
+Activation puts six symlinks under nv's data directory on PATH: `node`, `npm`, `npx`, `pnpm`, `yarn`, and `bun`. Selection happens at invocation, including for `#!/usr/bin/env node`; changing directories never executes project code. The first invocation may download a runtime or manager, but doesn't automatically sync dependencies. Only the selected manager uses its project pin. Keep one PATH manager in charge: if you enable nv in your shell profile, avoid a competing fnm/nvm auto-switch hook. nv never edits that profile.
 
 ## Everyday use
 
@@ -41,7 +60,7 @@ nv x prettier@3 --version     # npm exec --yes (may download and execute code)
 nv tool install prettier@3    # isolated npm prefix; launcher in $NV_HOME/bin
 ```
 
-Add `${NV_HOME:-$HOME/.nv}/bin` to PATH if you want installed tool commands available outside nv. Installing a tool that exposes the same command replaces the previous nv launcher. `nv install bun@1`, `nv install deno@2` and `nv install pnpm@12` provision executables and print their bin directories. Deno is install-only; project commands target package.json projects, not deno.json.
+Add the nv data directory's `bin` subdirectory to PATH if you want installed tool commands available outside nv. Installing a tool that exposes the same command replaces the previous nv launcher. `nv install bun@1`, `nv install deno@2` and `nv install pnpm@12` provision executables and print their bin directories. Deno is install-only; project commands target package.json projects, not deno.json.
 
 ## Selection and synchronization
 
@@ -53,18 +72,22 @@ Add `${NV_HOME:-$HOME/.nv}/bin` to PATH if you want installed tool commands avai
 ## Local inventory and cleanup
 
 ```sh
-nv list                       # projects seen by this nv home, not a disk scan
+nv list                       # inventory; scans current directory if empty
 nv doctor --all               # compare recorded installs and inputs
 nv storage                    # disk blocks, deduplicated by device + inode
 nv sleep ./old-app            # preview only
 nv sleep ./old-app --apply    # remove the registered root node_modules
 nv clean --inactive 90d       # preview by last use through nv
 nv clean --unused --apply     # forget missing roots; never deletes runtime caches
+nv gc                         # preview idle runtime/cache and missing checkout cleanup
+nv gc --apply                 # collect only eligible nv data, never Git worktree metadata
 ```
 
 **Check the preview before using `--apply`.** Sleep deletes everything under the registered root `node_modules`, including manual edits. It requires a matching directory identity, nv marker and a lockfile; it skips PnP installs. It leaves source, locks and nested workspace installs alone. The next `nv run` restores dependencies. Activity outside nv isn't tracked; stop external processes first. `clean --inactive` uses the same guards, and `--unused` only removes database entries.
 
-`NV_HOME` defaults to `~/.nv` and must be absolute. It contains `registry.db`, locks, runtimes, managers, tools, launchers, npm and Bun caches. pnpm and Yarn keep their own store locations. `storage` measures nv's managed categories and registered root node_modules; it excludes external stores, symlinks and nested project installs outside those trees. Shared files count against the first tree visited. Reported tree allocation isn't guaranteed reclaimable space. pnpm and Bun can share package contents; nv does not turn npm installs into hardlinks.
+`nv gc` has a 30-day grace period. It checks nv-owned Node, Bun and Deno installs, npm content and npx caches, and the Bun cache when not needed. It protects project selections and last-synced runtimes, the default Node release, tool launchers and explicitly installed or pinned runtimes. It forgets missing roots and reports abandoned Git worktrees without pruning Git metadata, branches or live checkouts. `--apply` requires exclusive access; stop active nv commands first. A cold cache may require another download.
+
+Data lives in `$XDG_DATA_HOME/nv` (normally `~/.local/share/nv`), or the existing `~/.nv` when upgrading a v0.1 registry. Set `NV_HOME` to an absolute path to override. It contains `registry.db`, locks, runtimes, managers, tools, optional shell shims, npm and Bun caches. pnpm and Yarn keep their own store locations. `storage` measures nv's managed categories and inventoried root node_modules; it excludes external stores, symlinks and nested project installs outside those trees. Shared files count against the first tree visited. Reported tree allocation isn't guaranteed reclaimable space. pnpm and Bun can share package contents; nv does not turn npm installs into hardlinks.
 
 ## Development
 
