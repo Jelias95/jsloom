@@ -90,6 +90,18 @@ pub fn execute(
     let root = &project.root;
     let launch = matches!(action, Action::Run { .. } | Action::Exec { .. });
     let guard = ProjectGuard::acquire(home, root, launch)?;
+    if matches!(action, Action::Sync { .. }) {
+        if let Some(journal) = db.pending(root)? {
+            guard.exclusive(root)?;
+            native::recover(root, &db, &journal)?;
+            eprintln!(
+                "nv: restored interrupted native install in {}",
+                root.display()
+            );
+        }
+    } else {
+        db.require_idle(root)?;
+    }
     if let Action::Sync {
         locked,
         offline,
@@ -117,8 +129,16 @@ pub fn execute(
             root.display()
         );
         guard.exclusive(root)?;
+        let record = || {
+            db.record(
+                root,
+                &node.version,
+                backend.id(),
+                &project.stamp(&node.version, backend.id())?,
+            )
+        };
         match &backend {
-            Backend::Native => native::sync(home, project, action, &db)?,
+            Backend::Native => native::sync(home, project, action, &db, record)?,
             Backend::Compatibility(manager) => {
                 let previous = db.stamp(root)?;
                 db.invalidate(root)?;
@@ -131,14 +151,9 @@ pub fn execute(
                         .is_some_and(|(old, _)| old != node.version);
                     manager.install(home, &node, project, rebuild)?;
                 }
+                record()?;
             }
         }
-        db.record(
-            root,
-            &node.version,
-            backend.id(),
-            &project.stamp(&node.version, backend.id())?,
-        )?;
     }
     if !launch {
         return Ok(ExitCode::SUCCESS);

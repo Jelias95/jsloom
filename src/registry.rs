@@ -51,7 +51,7 @@ impl Registry {
         let conn = Connection::open(home.join(DB_NAME))
             .with_context(|| format!("opening registry in {}", home.display()))?;
         conn.busy_timeout(Duration::from_secs(10))?;
-        if conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? >= 1 {
+        if conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? >= 2 {
             return Ok(Self { home, conn });
         }
         // Serialise first use across multiple agents. SQLite's initial WAL
@@ -75,9 +75,59 @@ impl Registry {
              CREATE INDEX IF NOT EXISTS projects_last_used ON projects(last_used);
              CREATE TABLE IF NOT EXISTS discovered (root TEXT PRIMARY KEY) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS kept_runtimes (path TEXT PRIMARY KEY) WITHOUT ROWID;
-             PRAGMA user_version = 1;",
+             CREATE TABLE IF NOT EXISTS publications (
+                 root TEXT PRIMARY KEY, journal BLOB NOT NULL
+             ) WITHOUT ROWID;
+             PRAGMA user_version = 2;",
         )?;
         Ok(Self { home, conn })
+    }
+
+    pub fn begin_publication(&self, root: &Path, journal: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO publications VALUES (?1, ?2)",
+            params![utf8_path(root)?, journal],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending(&self, root: &Path) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT journal FROM publications WHERE root = ?1",
+                [utf8_path(root)?],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn require_idle(&self, root: &Path) -> Result<()> {
+        if self.pending(root)?.is_some() {
+            bail!(
+                "interrupted native install in {}; run nv sync to recover",
+                root.display()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn finish_publication(
+        &self,
+        root: &Path,
+        record: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let count = tx.execute(
+            "DELETE FROM publications WHERE root = ?1",
+            [utf8_path(root)?],
+        )?;
+        if count != 1 {
+            bail!("missing native install journal");
+        }
+        record()?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn record(&self, root: &Path, node: &str, manager: &str, stamp: &str) -> Result<()> {
@@ -266,6 +316,11 @@ impl Registry {
     ) -> Result<Vec<Item>> {
         let now = now_unix();
         let mut items = Vec::new();
+        let interrupted = self
+            .conn
+            .prepare("SELECT root FROM publications")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
         for root in roots {
             let checkout = crate::discovery::checkout(&root);
             if let Some(common) = common
@@ -302,6 +357,7 @@ impl Registry {
                 match crate::project::Project::find(path, None) {
                     Ok(project) => {
                         let state = match entry.as_ref() {
+                            _ if interrupted.contains(utf8_path(path)?) => "interrupted",
                             Some(e) => match status(e) {
                                 state @ ("active" | "ready (pnp)" | "ready (empty)") => {
                                     match project.stamp(&e.node, &e.manager) {
@@ -316,6 +372,9 @@ impl Registry {
                             None => "discovered",
                         };
                         item.detail = match &entry {
+                            _ if state == "interrupted" => {
+                                "Run nv sync to recover the interrupted install".into()
+                            }
                             Some(e) => format!(
                                 "Last sync: node@{}  {}  ({})",
                                 e.node,
@@ -493,6 +552,7 @@ impl Registry {
 
     fn sleep_locked(&self, root: &str, min_inactive_days: Option<u64>, apply: bool) -> Result<()> {
         let path = Path::new(root);
+        self.require_idle(path)?;
         let entry = self
             .load_entry(root)?
             .with_context(|| format!("{} is not recorded", path.display()))?;

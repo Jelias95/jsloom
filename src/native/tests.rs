@@ -93,17 +93,6 @@ fn registry_paths_and_integrity_must_both_match() {
 }
 
 #[test]
-fn publication_failure_restores_earlier_files() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let stage = tempfile::tempdir_in(root.path())?;
-    fs::write(root.path().join(MANIFEST), "original")?;
-    fs::write(stage.path().join(MANIFEST), "new")?;
-    assert!(install::publish(root.path(), stage.path(), &[MANIFEST, LOCK]).is_err());
-    assert_eq!(fs::read_to_string(root.path().join(MANIFEST))?, "original");
-    Ok(())
-}
-
-#[test]
 fn compatible_peers_share_the_highest_common_host_and_reuse_the_lock() -> Result<()> {
     let manifest = json!({"dependencies":{"left":"1","right":"1"}});
     let mut previous = Packages::new();

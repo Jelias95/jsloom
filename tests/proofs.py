@@ -53,6 +53,45 @@ def publication():
     check("rollback completed", And(inv, done == 0), And(Not(live), backup))
     check("all files published", And(inv, done == n), And(live, Not(backup)))
 
+    recovered, undone = Int("recovered"), Int("undone")
+    remaining = done - undone
+    # Scan until the first old entry; a new entry after that boundary is invalid.
+    bounds = And(undone >= 0, undone <= done, recovered >= 0, recovered <= n)
+    boundary = And(
+        Or(recovered == 0, recovered - 1 < remaining),
+        Or(recovered == n, recovered >= remaining),
+    )
+    check(
+        "restart determines unique prefix",
+        And(bounds, boundary),
+        recovered == remaining,
+    )
+    check("replay original prefix after interruption", bounds, done == remaining, sat)
+    recorded, pending = Bool("recorded"), Bool("pending")
+
+    def durable(k, journal, committed):
+        return Or(
+            And(journal, Not(committed)),
+            And(Not(journal), Not(committed), k == 0),
+            And(Not(journal), committed, k == n),
+        )
+
+    state = durable(done, pending, recorded)
+    for name, guard, after, journal, committed in [
+        ("prepare", And(Not(pending), Not(recorded)), done, True, False),
+        ("publish one", And(pending, done < n), done + 1, pending, recorded),
+        ("undo one", And(pending, done > 0), done - 1, pending, recorded),
+        ("abort", And(pending, done == 0), done, False, False),
+        ("record and clear", And(pending, done == n), done, False, True),
+    ]:
+        check(name, And(state, guard), durable(after, journal, committed))
+    check(
+        "clear before recording",
+        And(state, pending, done == n),
+        durable(done, False, recorded),
+        sat,
+    )
+
 
 def record(name, major):
     version = f"{major}.0.0"

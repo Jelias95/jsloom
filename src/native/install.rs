@@ -1,7 +1,6 @@
 use super::{LOCK, MANIFEST, NAME, encode, graph, manifest, read_lock, resolve, store};
 use crate::{cli::Action, project::Project, registry::Registry};
-use anyhow::{Context, Result, bail, ensure};
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{fs, path::Path};
 fn edit(data: &mut Value, action: &Action) -> Result<bool> {
@@ -41,45 +40,18 @@ fn edit(data: &mut Value, action: &Action) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn publish(root: &Path, stage: &Path, files: &[&str]) -> Result<()> {
-    let new_tree = !root.join("node_modules").try_exists()?;
-    let swap = |name: &str| {
-        renameat_with(
-            CWD,
-            stage.join(name),
-            CWD,
-            root.join(name),
-            RenameFlags::EXCHANGE,
-        )
-    };
-    for (i, name) in files.iter().enumerate() {
-        let result = if *name == "node_modules" && new_tree {
-            renameat_with(
-                CWD,
-                stage.join(name),
-                CWD,
-                root.join(name),
-                RenameFlags::NOREPLACE,
-            )
-        } else {
-            swap(name)
-        };
-        if let Err(e) = result {
-            for file in files[..i].iter().rev() {
-                swap(file).context("failed to restore original inputs")?;
-            }
-            bail!("publishing {name}: {e}");
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn unmanaged(root: &Path, db: &Registry) -> Result<bool> {
     let nm = root.join("node_modules");
     Ok(nm.is_symlink() || (nm.try_exists()? && (!nm.is_dir() || db.stamp(root)?.is_none())))
 }
 
-pub fn sync(home: &Path, project: &Project, action: &Action, db: &Registry) -> Result<()> {
+pub fn sync(
+    home: &Path,
+    project: &Project,
+    action: &Action,
+    db: &Registry,
+    record: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let root = &project.root;
     let original = project.stamp("", NAME)?;
     let mut data = manifest(root)?;
@@ -132,7 +104,9 @@ pub fn sync(home: &Path, project: &Project, action: &Action, db: &Registry) -> R
         root.display(),
         active.len()
     );
-    let temp = tempfile::tempdir_in(root)?;
+    let temp = tempfile::Builder::new()
+        .prefix(".nv-stage-")
+        .tempdir_in(root)?;
     let stage = temp.path();
     store::materialize(home, &lock.packages, &active, stage, offline, hardlink)?;
     let mut files = Vec::new();
@@ -156,5 +130,5 @@ pub fn sync(home: &Path, project: &Project, action: &Action, db: &Registry) -> R
         )?;
     }
     files.push("node_modules");
-    publish(root, stage, &files)
+    super::publication::publish(root, temp, &files, db, record)
 }

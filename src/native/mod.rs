@@ -2,6 +2,7 @@ mod graph;
 mod install;
 mod migrate;
 mod pnpm;
+mod publication;
 mod resolve;
 mod store;
 #[cfg(test)]
@@ -12,6 +13,7 @@ use crate::{manager, node::Node, project::Project};
 use anyhow::{Context, Result, ensure};
 pub use install::sync;
 pub use migrate::{export, migrate};
+pub use publication::recover;
 pub use resolve::outdated;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

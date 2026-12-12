@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import shutil
+import sqlite3
 import tarfile
 import unittest
 
@@ -111,6 +112,21 @@ class NativeTests(ProjectCase):
         self.assertEqual(
             self.nv("exec", "--no-sync", "hello", cwd=other).stdout.strip(), "[]"
         )
+
+    def test_registry_failure_restores_files_and_last_working_install(self):
+        self.fixture()
+        self.nv("migrate")
+        self.nv("sync", "--offline")
+        before = {file: file.read_bytes() for file in (self.manifest, self.lock)}
+        with sqlite3.connect(self.home / "registry.db") as db:
+            db.execute(
+                "CREATE TRIGGER fail_record BEFORE UPDATE OF stamp ON projects "
+                "BEGIN SELECT RAISE(ABORT, 'cannot commit'); END"
+            )
+        db.close()
+        self.assertIn("cannot commit", self.nv("remove", "@sample/tool", code=1).stderr)
+        self.assertEqual(before, {file: file.read_bytes() for file in before})
+        self.assertEqual(self.nv("exec", "--no-sync", "hello").stdout.strip(), "[]")
 
     def test_locked_drift_and_offline_miss_do_not_publish(self):
         archive = self.fixture()

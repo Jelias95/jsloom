@@ -20,7 +20,7 @@ Existing projects stay in **compatibility mode**: no nv manifest, extra lockfile
 Linux/WSL2 with glibc, `curl`, `tar`, gzip and CA certificates. The release binary is for x86-64, built on Ubuntu 24.04. Linux arm64 is supported in source but untested.
 
 ```sh
-gh release download v0.7.0 -R Jelias95/nv -p nv-linux-x86_64
+gh release download v1.0.0 -R Jelias95/nv -p nv-linux-x86_64
 install -Dm755 nv-linux-x86_64 ~/.local/bin/nv
 nv --version
 ```
@@ -53,7 +53,7 @@ nv migrate --rollback           # remove only the unmodified imported lock
 nv sync                         # prepare the original manager's installation
 ```
 
-Preview validates versions, edges, platform constraints, registry locations and integrity metadata. With `--verify` it also populates the cache, extracts active packages in a temporary directory and checks bin links, hooks and dependencies without running project code. If `move_node_modules` is true, move the unmanaged tree aside before native sync; nv will not replace it. A new worktree avoids that step. Native installs use a staging directory and exchange files only after validation. Each exchange is atomic on supported Linux filesystems; the entire multi-file update is **not** crash-atomic.
+Preview validates versions, edges, platform constraints, registry locations and integrity metadata. With `--verify` it also populates the cache, extracts active packages in a temporary directory and checks bin links, hooks and dependencies without running project code. If `move_node_modules` is true, move the unmanaged tree aside before native sync; nv will not replace it. A new worktree avoids that step.
 
 Rollback checks the original lock digest and reconstructed graph. It refuses to discard a changed graph, restore a different source lock, or undo native dependency edits. Use version control to retain both inputs before making changes. `nv export --manager pnpm --output-dir ../target` creates a lockfile in an existing directory. Export supports npm, pnpm and Yarn Classic, never overwrites a file and never switches backends. Omit `--output-dir` to use the project root. Preview with `--dry-run`.
 
@@ -64,6 +64,12 @@ Native resolution intersects peer ranges, reuses compatible locked versions, oth
 `nv sync --locked` refuses native dependency drift. `nv sync --offline` also refuses to download Node or packages. Both require `nv.lock`. Verified SHA-512/SHA-256 tarballs live in `$NV_HOME/store`. On filesystems supporting reflinks, nv clones verified expanded files copy-on-write. Elsewhere (including typical WSL ext4) it extracts isolated writable copies. `nv storage` counts hardlinks once but cannot account for shared reflink extents. GC does not prune this store.
 
 `nv sync --hardlink` explicitly shares read-only files across trusted checkouts on one filesystem. **Changing permissions and then writing to these files can damage every linked checkout.** Do not use it with tools that modify dependencies. A plain `nv sync --offline` returns to isolated files. Expanded files are checked against their saved digests before reuse.
+
+### Recovering an interrupted native install
+
+`nv doctor` reports `interrupted` if publication stopped between file exchanges and registry commit. Use the same `NV_HOME` and run `nv sync` (or `nv sync --offline` if already cached). nv restores the uncommitted exchanges in reverse order, then syncs the original inputs. A killed `add` or `remove` may need to be issued again. Until recovery, nv refuses project launches, edits, migration and sleep.
+
+Keep the `.nv-stage-*` directory and registry intact. Recovery checks checkout and directory identities and the contents of the exchanged manifest and lock. If they diverge, nv stops before restoring anything. Preserve both copies before reconciling edits. Files *inside* `node_modules` are disposable, not individually protected. The journal covers process interruption during publication, not power loss, external writers, or compatibility-manager installs. A kill during extraction or after commit can leave an unreferenced staging directory.
 
 ## Discovery and dashboard
 
@@ -162,9 +168,9 @@ python3 bench/launch.py --binary target/release/nv --projects 100 --runs 21
 
 The integration suite uses Python 3, Git and a real Node distribution with npm. The benchmark times warm CLI launches in disposable directories, reporting medians and p95. Add `--baseline /path/to/older/nv` to interleave versions with direct Node and npm. Initial setup may download a runtime. These measurements include process startup and the probe, not cold installation time.
 
-`src/cli.rs` parses commands. `src/backend.rs` coordinates checkout leases, runtime selection, freshness checks and handoff. `src/manager.rs` owns compatibility operations. `src/native/` separates lock translation (`migrate`, `pnpm`), registry resolution (`resolve`), graph checks (`graph`), archive verification and extraction (`store`), and staged publication (`install`).
+`src/cli.rs` parses commands. `src/backend.rs` coordinates checkout leases, runtime selection, freshness checks and handoff. `src/manager.rs` owns compatibility operations. `src/native/` separates lock translation (`migrate`, `pnpm`, `yarn`), registry resolution (`resolve`), graph checks (`graph`), archive verification and extraction (`store`), staging (`install`) and journaled exchanges (`publication`).
 
-`tests/model.py` exhaustively explores two launchers, one editor and GC, including non-atomic lock downgrade and early exit. Negative controls drop the gate or inherited leases and must find counterexamples. `tests/proofs.py` uses Z3 to check the prefix invariant of forward/reverse file exchanges for arbitrary file counts. It also compares the real migration CLI with an independent solver on 144 small peer graphs. These checks assume successful atomic filesystem operations and kernel lock semantics; they don't prove the Rust implementation, fairness or power-loss recovery.
+`tests/model.py` exhaustively explores two launchers, one editor and GC, including non-atomic lock downgrade and early exit. Negative controls drop the gate or inherited leases and must find counterexamples. `tests/proofs.py` uses Z3 to check forward and reverse exchanges for arbitrary file counts, recovery after partial rollback, and joint commit of the install record and journal deletion. It compares the real migration CLI with an independent solver on 144 small peer graphs. Rust tests reopen the registry after every exchange and partial rollback, with and without a previous install. These checks assume atomic filesystem operations, SQLite transactions and kernel lock semantics; they don't prove the Rust implementation, fairness or power-loss recovery.
 
 Regression sources: [npm ci](https://github.com/npm/cli/blob/latest/test/lib/commands/ci.js) (dry-run, out-of-sync installs, build hooks discovered after extraction), [pnpm lockfile import](https://github.com/pnpm/pnpm/blob/main/pnpm/crates/lockfile-import/src/npm/tests.rs) (nested scoped versions), [npm #10442](https://github.com/npm/cli/issues/10442) (removed optional dependencies), [npm #10043](https://github.com/npm/cli/issues/10043) (platform-specific packages), and [pnpm #18903](https://github.com/pnpm/pnpm/issues/18903) (alias/override ambiguity). Tests use independent local fixtures, not live upstream checkouts.
 

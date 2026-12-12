@@ -49,6 +49,7 @@ fn inspect(db: &Registry, project: &Project, doctor: bool, machine: bool) -> Res
         .and_then(|s| s.split_once(':'))
         .and_then(|(node, rest)| Some((node, rest.split_once(':')?.0)));
     let state = match previous {
+        _ if db.pending(&project.root)?.is_some() => "interrupted",
         None => "not synced",
         Some(_) if !has_install(&project.root) && !db.empty_install(&project.root)? => {
             "missing dependencies"
@@ -266,6 +267,7 @@ fn run() -> Result<ExitCode> {
         } => {
             let project = find()?;
             let _guard = project_lock(&home, &project.root)?;
+            db.require_idle(&project.root)?;
             native::migrate(
                 &project.root,
                 &db,
@@ -281,6 +283,7 @@ fn run() -> Result<ExitCode> {
         } => {
             let project = Project::find(&cwd, None)?;
             let _guard = project_lock(&home, &project.root)?;
+            db.require_idle(&project.root)?;
             native::export(
                 &project.root,
                 preferred.unwrap_or("npm"),
