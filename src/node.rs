@@ -445,22 +445,15 @@ pub fn ensure(home: &Path, spec: &str) -> Result<Node> {
     let parsed = parse_spec(spec)?;
     let target = target()?;
     fs::create_dir_all(home)?;
-    // Hot path: an exact version that is already installed needs no index.
-    if let Some(version) = exact(spec).filter(|version| installed(home, version).is_some()) {
-        return Ok(installed(home, &version).expect("checked above"));
+    // Reuse installed versions even when the release index is stale or absent.
+    if let Some(node) =
+        pick(&scan(home), &parsed, target).and_then(|version| installed(home, &version))
+    {
+        return Ok(node);
     }
-    let entries = index(home);
-    let version = match &entries {
-        Ok(entries) => match pick(entries, &parsed, target).or_else(|| pick(&scan(home), &parsed, target)) {
-            Some(version) => version,
-            None => bail!("no stable Node release matches {spec:?}"),
-        },
-        // Offline (or a bad cache): only an installed runtime can answer.
-        Err(err) => match pick(&scan(home), &parsed, target) {
-            Some(version) => version,
-            None => return Err(anyhow::anyhow!("{err:#}")).with_context(|| format!("resolving Node {spec:?} and nothing is installed")),
-        },
-    };
+    let entries = index(home)?;
+    let version = pick(&entries, &parsed, target)
+        .with_context(|| format!("no stable Node release matches {spec:?}"))?;
     if let Some(node) = installed(home, &version) {
         return Ok(node);
     }
@@ -469,27 +462,10 @@ pub fn ensure(home: &Path, spec: &str) -> Result<Node> {
         return Ok(node);
     }
     let lts = entries
-        .ok()
-        .and_then(|entries| entries.into_iter().find(|entry| entry.version == version))
+        .into_iter()
+        .find(|entry| entry.version == version)
         .and_then(|entry| entry.lts);
     install(home, &version, lts.as_deref())
-}
-
-/// An unambiguous `X.Y.Z` spec, optionally `v`-prefixed.
-fn exact(spec: &str) -> Option<Version> {
-    let spec = spec.trim();
-    let spec = spec.strip_prefix('v').unwrap_or(spec);
-    let parts: Vec<&str> = spec.split('.').collect();
-    match parts.as_slice() {
-        [major, minor, patch]
-            if [major, minor, patch]
-                .iter()
-                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) =>
-        {
-            Version::parse(spec).ok()
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -525,14 +501,6 @@ mod tests {
             serde_json::json!({ "version": version, "lts": lts }).to_string(),
         )?;
         Ok(bin)
-    }
-
-    /// A fresh cached index: `ensure` then answers without any network access.
-    fn warm_cache(home: &Path) -> Result<()> {
-        let cache = home.join("cache/node");
-        fs::create_dir_all(&cache)?;
-        fs::write(cache.join("index.json"), INDEX)?;
-        Ok(())
     }
 
     #[test]
@@ -607,7 +575,6 @@ mod tests {
     fn installed_runtimes_are_reused_without_downloading() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let home = dir.path();
-        warm_cache(home)?;
         let bin = fake_install(home, "24.3.1", Some("Jod"))?;
         let node = ensure(home, "lts/jod")?;
         assert_eq!(node.version, "24.3.1");
