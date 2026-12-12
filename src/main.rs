@@ -144,6 +144,8 @@ enum Action {
     Worktrees {
         #[arg(long)]
         json: bool,
+        #[arg(long, default_value_t = 4)]
+        depth: usize,
     },
     /// Measure allocated storage, counting hardlinks once.
     Storage,
@@ -177,7 +179,7 @@ fn days(s: &str) -> Result<u64, String> {
         .ok_or_else(|| "expected days, e.g. 90d".into())
 }
 
-fn json(value: &impl serde::Serialize) -> Result<()> {
+fn json(value: &(impl serde::Serialize + ?Sized)) -> Result<()> {
     let mut out = std::io::stdout().lock();
     serde_json::to_writer(&mut out, value)?;
     writeln!(out)?;
@@ -440,18 +442,18 @@ fn run() -> Result<ExitCode> {
         Action::Scan { path, depth, json } => {
             let found = db.discover(path, *depth)?;
             if !json {
-                println!("Found {found} project(s) under {}", path.display());
+                println!("Found {} project(s) from {}", found.len(), path.display());
             }
-            db.list(*json, None, false)?;
+            Registry::list(&db.live_inventory(found, None)?, *json)?;
         }
         Action::Dashboard => {
             db.discover(&cwd, 4)?;
-            db.list(false, None, false)?;
+            Registry::list(&db.inventory()?, false)?;
         }
-        Action::Worktrees { json } => {
+        Action::Worktrees { json, depth } => {
             let checkout = discovery::checkout(&cwd).context("not in a Git worktree")?;
-            db.discover(&checkout.root, 4)?;
-            db.list(*json, Some(&checkout.common), false)?;
+            let found = db.discover(&checkout.root, *depth)?;
+            Registry::list(&db.live_inventory(found, Some(&checkout.common))?, *json)?;
         }
         Action::Gc { apply } => {
             discovery::abandoned(&db.inventory_roots()?)?;
@@ -495,10 +497,17 @@ fn run() -> Result<ExitCode> {
             tools::install(&home, &node, package)?;
         }
         Action::List { json, cached } => {
-            if !cached && db.inventory_roots()?.is_empty() {
-                db.discover(&cwd, 4)?;
-            }
-            db.list(*json, None, *cached)?;
+            let entries = if *cached {
+                db.cached_inventory()?
+            } else {
+                let roots = db.inventory_roots()?;
+                if roots.is_empty() {
+                    db.live_inventory(db.discover(&cwd, 4)?, None)?
+                } else {
+                    db.live_inventory(roots, None)?
+                }
+            };
+            Registry::list(&entries, *json)?;
         }
         Action::Storage => db.storage()?,
         Action::Sleep { path, apply } => {

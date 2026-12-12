@@ -29,7 +29,6 @@ use crate::registry::{self, Item, Registry};
 
 const MIN_WIDTH: u16 = 30;
 const MIN_HEIGHT: u16 = 8;
-const POLL: Duration = Duration::from_millis(120);
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const SCAN_DEPTH: usize = 4;
 
@@ -824,9 +823,7 @@ fn render_full(out: &mut impl io::Write, app: &mut App, w: usize, h: usize) -> i
 }
 
 pub fn run(home: &Path, cwd: &Path) -> Result<()> {
-    let items = Registry::open(home)
-        .and_then(|db| db.cached_inventory())
-        .context("reading cached project inventory")?;
+    let items = Registry::snapshot(home).context("reading cached project inventory")?;
     let mut app = App::new(home, cwd, items);
     let mut screen = Screen::enter()?;
     let result = event_loop(&mut app);
@@ -844,7 +841,9 @@ fn event_loop(app: &mut App) -> Result<()> {
         let (width, height) = terminal::size().unwrap_or((80, 24));
         render(app, width, height).context("drawing dashboard")?;
         // Block on input when idle; wake for spinner and results while busy.
-        let ready = !app.busy() || event::poll(POLL).context("polling terminal")?;
+        // Avoid a full spinner interval of input latency on a small scan.
+        let interval = Duration::from_millis(12 << app.tick.min(3));
+        let ready = !app.busy() || event::poll(interval).context("polling terminal")?;
         if ready && let Event::Key(key) = event::read().context("reading terminal event")? {
             app.handle_key(key);
         }

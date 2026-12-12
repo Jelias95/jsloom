@@ -5,7 +5,7 @@
 //! `record`/`stamp`. `sleep` (also reachable through `clean`) does take it and
 //! revalidates everything before deleting `node_modules`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, Metadata};
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
@@ -230,7 +230,7 @@ impl Registry {
     }
 
     // Discovery never adopts existing installs or marks them eligible for cleanup.
-    pub fn discover(&self, base: &Path, depth: usize) -> Result<usize> {
+    pub fn discover(&self, base: &Path, depth: usize) -> Result<BTreeSet<PathBuf>> {
         let roots = crate::discovery::scan(base, &self.home, depth)?;
         let tx = self.conn.unchecked_transaction()?;
         {
@@ -240,7 +240,7 @@ impl Registry {
             }
         }
         tx.commit()?;
-        Ok(roots.len())
+        Ok(roots)
     }
 
     pub fn inventory_roots(&self) -> Result<Vec<PathBuf>> {
@@ -249,6 +249,13 @@ impl Registry {
             .prepare("SELECT root FROM projects UNION SELECT root FROM discovered ORDER BY root")?;
         let paths = stmt.query_map([], |r| r.get::<_, String>(0).map(PathBuf::from))?;
         Ok(paths.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn snapshot(home: &Path) -> Result<Vec<Item>> {
+        if !home.join(DB_NAME).try_exists()? {
+            return Ok(Vec::new());
+        }
+        Self::open(home)?.cached_inventory()
     }
 
     pub fn cached_inventory(&self) -> Result<Vec<Item>> {
@@ -279,25 +286,24 @@ impl Registry {
     }
 
     pub fn inventory(&self) -> Result<Vec<Item>> {
-        self.live_inventory(None)
+        self.live_inventory(self.inventory_roots()?, None)
     }
 
-    fn live_inventory(&self, common: Option<&Path>) -> Result<Vec<Item>> {
+    pub fn live_inventory(
+        &self,
+        roots: impl IntoIterator<Item = PathBuf>,
+        common: Option<&Path>,
+    ) -> Result<Vec<Item>> {
         let now = now_unix();
-        let mut managed: std::collections::HashMap<_, _> = self
-            .load_all()?
-            .into_iter()
-            .map(|entry| (entry.root.clone(), entry))
-            .collect();
         let mut items = Vec::new();
-        for root in self.inventory_roots()? {
+        for root in roots {
             let checkout = crate::discovery::checkout(&root);
             if let Some(common) = common
                 && !checkout.as_ref().is_some_and(|c| c.common == common)
             {
                 continue;
             }
-            let entry = managed.remove(utf8_path(&root)?);
+            let entry = self.load_entry(utf8_path(&root)?)?;
             let mut item = Item {
                 node: String::new(),
                 manager: String::new(),
@@ -366,14 +372,9 @@ impl Registry {
         Ok(items)
     }
 
-    pub fn list(&self, json: bool, worktrees: Option<&Path>, cached: bool) -> Result<()> {
-        let entries = if cached {
-            self.cached_inventory()?
-        } else {
-            self.live_inventory(worktrees)?
-        };
+    pub fn list(entries: &[Item], json: bool) -> Result<()> {
         if json {
-            return crate::json(&entries);
+            return crate::json(entries);
         }
         if entries.is_empty() {
             println!("no projects recorded");
@@ -606,13 +607,12 @@ impl Registry {
     fn load_entry(&self, root: &str) -> Result<Option<Entry>> {
         Ok(self
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT root, node, manager, stamp, last_used, synced,
                         root_dev, root_ino, nm_dev, nm_ino
                  FROM projects WHERE root = ?1",
-                params![root],
-                entry_from_row,
-            )
+            )?
+            .query_row(params![root], entry_from_row)
             .optional()?)
     }
 

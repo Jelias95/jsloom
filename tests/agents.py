@@ -150,6 +150,13 @@ class AgentTests(unittest.TestCase):
         self.assertEqual({r["root"] for r in data}, {str(first), str(second)})
         self.assertEqual({r["checkout"]["linked"] for r in data}, {False, True})
         self.assertEqual(len({r["checkout"]["common"] for r in data}), 1)
+        scoped = json.loads(self.nv("scan", "--json").stdout)
+        self.assertEqual([entry["root"] for entry in scoped], [str(self.app)])
+        cached = json.loads(self.nv("list", "--cached", "--json").stdout)
+        self.assertEqual(
+            {entry["root"] for entry in cached},
+            {str(self.app), str(first), str(second)},
+        )
         self.assertFalse((self.home / "runtimes").exists())
         self.nv("run", "ok", cwd=second)
         self.assertFalse((first / "package-lock.json").exists())
