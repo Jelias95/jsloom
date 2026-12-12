@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256, Sha512};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{self, Seek},
+    io::{self, Read, Seek},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Component, Path, PathBuf},
     sync::Mutex,
@@ -113,6 +113,34 @@ fn relative(path: &Path) -> bool {
         .all(|part| matches!(part,Component::Normal(name) if name!="node_modules"))
 }
 
+// Some npm archives ship both ./dist/index.js and dist/index.js. Never
+// overwrite a staged file or let archive order choose between different files.
+fn check_duplicate<R: Read>(
+    path: &Path,
+    entry: &mut tar::Entry<'_, R>,
+    executable: bool,
+) -> Result<()> {
+    let mut size = entry.size();
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.len() == size
+            && (meta.permissions().mode() & 0o111 != 0) == executable,
+        "conflicting archive entry: {path:?}"
+    );
+    let mut previous = File::open(path)?;
+    let mut a = [0; 8192];
+    let mut b = [0; 8192];
+    while size > 0 {
+        let n = size.min(a.len() as u64) as usize;
+        previous.read_exact(&mut a[..n])?;
+        entry.read_exact(&mut b[..n])?;
+        ensure!(a[..n] == b[..n], "conflicting archive entry: {path:?}");
+        size -= n as u64;
+    }
+    Ok(())
+}
+
 fn extract(file: File, dir: &Path) -> Result<Value> {
     fs::create_dir_all(dir)?;
     let mut archive = tar::Archive::new(GzDecoder::new(file));
@@ -151,9 +179,17 @@ fn extract(file: File, dir: &Path) -> Result<Value> {
             .checked_sub(entry.size())
             .context("oversized package")?;
         fs::create_dir_all(target.parent().context("missing archive parent")?)?;
-        let mut output = File::create_new(&target)?;
+        let executable = entry.header().mode()? & 0o111 != 0;
+        let mut output = match File::create_new(&target) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                check_duplicate(&target, &mut entry, executable)?;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         io::copy(&mut entry, &mut output)?;
-        if entry.header().mode()? & 0o111 != 0 {
+        if executable {
             output.set_permissions(fs::Permissions::from_mode(0o755))?;
         }
     }

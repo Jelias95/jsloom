@@ -356,6 +356,26 @@ class NativeTests(ProjectCase):
         self.assertIn("integrity", self.jsl("sync", code=1).stderr)
         self.assertEqual(self.jsl("exec", "--no-sync", "hello").stdout.strip(), "[]")
 
+    def test_identical_dot_aliases_install_in_copy_and_hardlink_modes(self):
+        body = "module.exports = 42;\n"
+        self.fixture(extra={"./dist/index.js": body, "dist/index.js": body})
+        self.jsl("migrate", "--verify")
+        for flags in [(), ("--hardlink",)]:
+            with self.subTest(flags=flags):
+                self.jsl("sync", "--offline", *flags)
+                self.assertEqual(
+                    self.jsl("node", "-p", "require('@sample/tool/dist')").stdout.strip(),
+                    "42",
+                )
+
+    def test_conflicting_dot_aliases_do_not_publish(self):
+        prefix = "x" * 8192
+        self.fixture(extra={"dist/index.js": prefix + "a", "./dist/index.js": prefix + "b"})
+        result = self.jsl("migrate", "--verify", code=1)
+        self.assertIn("conflicting archive entry", result.stderr)
+        self.assertFalse(self.lock.exists())
+        self.assertFalse(self.modules.exists())
+
     def test_rejects_builds_and_links_discovered_in_archive(self):
         for files, link in [({"binding.gyp": "{}"}, False), ({}, True)]:
             with self.subTest(files=files, link=link):

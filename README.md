@@ -24,7 +24,7 @@ First check `type -a jsl`: an unrelated linter uses the same command. The instal
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   cd "$tmp"
-  gh release download v2.0.0 -R Jelias95/jsloom -p jsl-linux-x86_64 -p SHA256SUMS
+  gh release download v2.0.1 -R Jelias95/jsloom -p jsl-linux-x86_64 -p SHA256SUMS
   sha256sum -c SHA256SUMS
   install -Dm755 jsl-linux-x86_64 "$HOME/.local/bin/jsl"
 )
@@ -32,7 +32,7 @@ export PATH="$HOME/.local/bin:$PATH"
 jsl --version
 ```
 
-Expect `jsl 2.0.0`.
+Expect `jsl 2.0.1`.
 
 **From source:** in this repository, run `cargo install --locked --path .` with Rust 1.89+ and a C compiler for bundled SQLite. Put Cargo's bin directory on `PATH`. Linux arm64 is untested.
 
@@ -207,6 +207,8 @@ Export writes a lockfile, not the manifest or dependencies. It never overwrites 
 By default, data lives in `$XDG_DATA_HOME/jsloom` or `~/.local/share/jsloom`. Override it with an absolute `JSLOOM_HOME`. Runtimes, managers, caches, registry and leases are shared by commands using that home. Each checkout has its own installed tree.
 
 Native installs verify SHA-512 or SHA-256 content from the native store or JSLoom's npm cache. Larger graphs use up to eight staging workers. Files are cloned copy-on-write where supported, otherwise extracted as isolated writable copies.
+
+Some npm tarballs contain both `package/./dist/index.js` and `package/dist/index.js`. Native extraction keeps one regular file when the bytes and executable status agree. A conflicting entry stops staging instead of overwriting the first file. Both entries count toward archive limits.
 
 | Command | Effect |
 |---|---|
