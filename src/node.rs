@@ -181,25 +181,31 @@ fn partial_ok(token: &str) -> bool {
         && (qualifier.is_empty() || components.len() == 3)
 }
 
+fn accepts(spec: &Spec, version: &Version, lts: Option<&str>) -> bool {
+    !version.is_prerelease() && match spec {
+        Spec::Latest => true,
+        Spec::Lts(None) => lts.is_some(),
+        Spec::Lts(Some(wanted)) => lts.is_some_and(|name| {
+            name.to_ascii_lowercase().replace(' ', "-") == wanted.replace(' ', "-")
+        }),
+        Spec::Range(range) => range.satisfies(version),
+    }
+}
+
+pub fn matches(spec: &str, version: &str, lts: Option<&str>) -> Result<bool> {
+    Ok(accepts(&parse_spec(spec)?, &Version::parse(version)?, lts))
+}
+
 fn pick(entries: &[Entry], spec: &Spec, target: &str) -> Option<Version> {
     entries
         .iter()
         // Locally installed runtimes carry no platform list; they already run
         // on this host.
         .filter(|entry| entry.files.is_empty() || entry.files.iter().any(|file| file == target))
-        .filter(|entry| {
-            entry.stable()
-                && match spec {
-                    Spec::Latest => true,
-                    Spec::Lts(None) => entry.lts.is_some(),
-                    Spec::Lts(Some(wanted)) => entry.lts.as_deref().is_some_and(|lts| {
-                        lts.to_ascii_lowercase().replace(' ', "-") == wanted.replace(' ', "-")
-                    }),
-                    Spec::Range(range) => range.satisfies(&entry.version),
-                }
-        })
-        .map(|entry| entry.version.clone())
+        .filter(|entry| accepts(spec, &entry.version, entry.lts.as_deref()))
+        .map(|entry| &entry.version)
         .max()
+        .cloned()
 }
 
 fn parse_index(bytes: &[u8]) -> Result<Vec<Entry>> {

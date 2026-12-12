@@ -34,6 +34,17 @@ const LOCKFILES: [&str; 6] = [
 /// never sleepable because there is no install tree to remove.
 const PNP_MARKER: &str = ".pnp.cjs";
 
+pub struct Item {
+    pub root: PathBuf,
+    pub node: String,
+    pub manager: String,
+    pub installed_node: Option<String>,
+    pub installed_manager: Option<String>,
+    pub status: String,
+    pub last_used: String,
+    pub detail: String,
+}
+
 pub struct Registry {
     home: PathBuf,
     conn: Connection,
@@ -72,7 +83,9 @@ impl Registry {
                 nm_dev      INTEGER,
                 nm_ino      INTEGER
              ) WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS projects_last_used ON projects(last_used);",
+             CREATE INDEX IF NOT EXISTS projects_last_used ON projects(last_used);
+             CREATE TABLE IF NOT EXISTS discovered (root TEXT PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS kept_runtimes (path TEXT PRIMARY KEY) WITHOUT ROWID;",
         )?;
         Ok(Self { home, conn })
     }
@@ -163,22 +176,106 @@ impl Registry {
         Ok(())
     }
 
+    pub fn keep_runtime(&self, path: &Path) -> Result<()> {
+        self.conn.execute("INSERT OR IGNORE INTO kept_runtimes VALUES (?1)", [utf8_path(path)?])?;
+        Ok(())
+    }
+
+    pub fn kept_runtimes(&self) -> Result<HashSet<PathBuf>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM kept_runtimes")?;
+        let paths = stmt.query_map([], |r| r.get::<_,String>(0).map(PathBuf::from))?;
+        Ok(paths.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Discovery never adopts existing installs or marks them eligible for cleanup.
+    pub fn discover(&self, base: &Path, depth: usize) -> Result<usize> {
+        let roots = crate::discovery::scan(base, &self.home, depth)?;
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut insert = tx.prepare("INSERT OR IGNORE INTO discovered VALUES (?1)")?;
+            for root in &roots { insert.execute([utf8_path(root)?])?; }
+        }
+        tx.commit()?;
+        Ok(roots.len())
+    }
+
+    pub fn inventory_roots(&self) -> Result<Vec<PathBuf>> {
+        let mut stmt = self.conn.prepare("SELECT root FROM projects UNION SELECT root FROM discovered ORDER BY root")?;
+        let paths = stmt.query_map([], |r| r.get::<_,String>(0).map(PathBuf::from))?;
+        Ok(paths.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn inventory(&self) -> Result<Vec<Item>> {
+        let now = now_unix();
+        let mut items = Vec::new();
+        for root in self.inventory_roots()? {
+            let entry = self.load_entry(utf8_path(&root)?)?;
+            let mut item = Item {
+                node: String::new(), manager: String::new(),
+                installed_node: entry.as_ref().map(|e| e.node.clone()),
+                installed_manager: entry.as_ref().map(|e| e.manager.clone()),
+                status: String::new(),
+                last_used: entry.as_ref().map(|e| format!("{} ({})",civil_date(e.last_used),age(e.last_used,now))).unwrap_or_else(|| "never".into()),
+                detail: String::new(), root,
+            };
+            let path = &item.root;
+            if missing(path) {
+                item.status = "missing".into();
+                item.detail = "Checkout absent; nv gc can forget this entry".into();
+            } else if fs::canonicalize(path).as_ref().ok() != Some(path) || !path.join("package.json").is_file() {
+                item.status = "changed".into();
+                item.detail = "Project root moved or package.json missing".into();
+            } else {
+                match crate::project::Project::find(path, None) {
+                    Ok(project) => {
+                        let state = match entry.as_ref() {
+                            Some(e) => match status(e) {
+                                state @ ("active" | "ready (pnp)") => match project.stamp(&e.node, &e.manager) {
+                                    Ok(stamp) if e.stamp.as_ref() == Some(&stamp) => state,
+                                    Ok(_) => "stale",
+                                    Err(_) => "unreadable",
+                                },
+                                state => state,
+                            },
+                            None if crate::has_install(path) => "unmanaged",
+                            None => "discovered",
+                        };
+                        item.detail = match &entry {
+                            Some(e) => format!("Last sync: node@{}  {}",e.node,e.manager),
+                            None => "Not managed; run nv sync or nv run in this project".into(),
+                        };
+                        if path.join(".git").is_file() { item.detail.push_str("  |  linked checkout"); }
+                        item.status = state.into();
+                        item.manager = project.manager;
+                        item.node = project.node;
+                    }
+                    Err(err) => {
+                        item.status = "invalid".into();
+                        item.detail = format!("{err:#}");
+                    }
+                }
+            }
+            items.push(item);
+        }
+        Ok(items)
+    }
+
     pub fn list(&self) -> Result<()> {
-        let entries = self.load_all()?;
+        let entries = self.inventory()?;
         if entries.is_empty() {
             println!("no projects recorded");
             return Ok(());
         }
-        let now = now_unix();
+        let safe = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
         let rows: Vec<[String; 5]> = entries
             .iter()
             .map(|e| {
                 [
-                    e.root.clone(),
-                    e.node.clone(),
-                    e.manager.clone(),
-                    format!("{} ({})", civil_date(e.last_used), age(e.last_used, now)),
-                    status(e).to_string(),
+                    safe(&e.root.to_string_lossy()),
+                    safe(e.installed_node.as_deref().unwrap_or(&e.node)),
+                    safe(e.installed_manager.as_deref().unwrap_or(&e.manager)),
+                    e.last_used.clone(),
+                    e.status.clone(),
                 ]
             })
             .collect();
@@ -221,11 +318,11 @@ impl Registry {
             errors += errs;
             report.push((label.to_string(), bytes));
         }
-        for entry in self.load_all()? {
-            let nm = Path::new(&entry.root).join("node_modules");
+        for root in self.inventory_roots()? {
+            let nm = root.join("node_modules");
             let (bytes, errs) = dir_alloc(&nm, &mut seen);
             errors += errs;
-            report.push((format!("node_modules {}", entry.root), bytes));
+            report.push((format!("node_modules {}", root.display()), bytes));
         }
         let total: u64 = report.iter().map(|(_, b)| *b).sum();
         for (label, bytes) in &report {
@@ -260,18 +357,20 @@ impl Registry {
     pub fn clean(&self, unused: bool, inactive_days: Option<u64>, apply: bool) -> Result<()> {
         if unused {
             let mut forgotten = 0usize;
-            for entry in self.load_all()? {
-                let path = Path::new(&entry.root);
+            for path in self.inventory_roots()? {
+                let path = path.as_path();
                 if !missing(path) {
                     continue;
                 }
                 if apply {
-                    self.conn
-                        .execute("DELETE FROM projects WHERE root = ?1", params![entry.root])
-                        .context("forgetting missing project")?;
-                    println!("forgot missing project {}", entry.root);
+                    let key = utf8_path(path)?;
+                    let tx = self.conn.unchecked_transaction()?;
+                    tx.execute("DELETE FROM projects WHERE root = ?1", [key])?;
+                    tx.execute("DELETE FROM discovered WHERE root = ?1", [key])?;
+                    tx.commit()?;
+                    println!("forgot missing project {}", path.display());
                 } else {
-                    println!("would forget missing project {}", entry.root);
+                    println!("would forget missing project {}", path.display());
                 }
                 forgotten += 1;
             }
@@ -495,6 +594,12 @@ fn status(entry: &Entry) -> &'static str {
         None if missing(&nm) => "sleeping",
         None => "changed",
     }
+}
+
+pub fn tree_size(path: &Path) -> String {
+    let (bytes, errors) = dir_alloc(path, &mut HashSet::new());
+    let size = human_bytes(bytes);
+    if errors == 0 { size } else { format!("{size} (partial)") }
 }
 
 /// Walk a directory without following symlinks and sum allocated bytes.
