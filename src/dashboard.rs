@@ -1,15 +1,15 @@
 //! Read-only terminal project browser.
 //!
-//! `run` borrows the terminal (raw mode plus the alternate screen) for as long
-//! as it is open and restores it on every exit path. All data comes from the
-//! registry inventory; the only extra work is an explicit, on-demand walk of
-//! the selected project's `node_modules`.
+//! `run` draws the cached registry snapshot immediately, then merges a
+//! background discovery + inventory pass. The terminal (raw mode plus the
+//! alternate screen) is restored on every exit path. Nothing here deletes
+//! files or executes programs; `c` prints a `cd` command after exit.
 
 use std::{
     collections::HashMap,
     fs,
     io::{self, Stdout, Write as _},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::Duration,
@@ -27,10 +27,11 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::registry::{self, Item, Registry};
 
-const MIN_WIDTH: u16 = 24;
-const MIN_HEIGHT: u16 = 7;
+const MIN_WIDTH: u16 = 30;
+const MIN_HEIGHT: u16 = 8;
 const POLL: Duration = Duration::from_millis(120);
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const SCAN_DEPTH: usize = 4;
 
 /// Terminal handle that restores the user's screen even when drawing fails.
 struct Screen {
@@ -67,15 +68,67 @@ impl Drop for Screen {
     }
 }
 
-#[derive(Default)]
 enum Storage {
-    #[default]
-    Unknown,
     Measuring,
     Done(String),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Sort {
+    Name,
+    Status,
+    Used,
+}
+
+impl Sort {
+    fn next(self) -> Self {
+        match self {
+            Sort::Name => Sort::Status,
+            Sort::Status => Sort::Used,
+            Sort::Used => Sort::Name,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Sort::Name => "name",
+            Sort::Status => "status",
+            Sort::Used => "last used",
+        }
+    }
+}
+
+/// Structured narrowing on top of the free-text filter.
+#[derive(PartialEq)]
+enum Scope {
+    Branch(Option<String>),
+    Node(String),
+    Repo(PathBuf),
+}
+
+impl Scope {
+    fn matches(&self, item: &Item) -> bool {
+        match self {
+            Scope::Branch(b) => item.checkout.as_ref().is_some_and(|c| &c.branch == b),
+            Scope::Node(v) => node_of(item) == v,
+            Scope::Repo(common) => item.checkout.as_ref().is_some_and(|c| &c.common == common),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Scope::Branch(b) => format!("branch {}", b.as_deref().unwrap_or("(detached)")),
+            Scope::Node(v) => format!("node {v}"),
+            Scope::Repo(common) => format!("repo {}", repo_name(common)),
+        }
+    }
+}
+
+type Scan = Receiver<Result<Vec<Item>, String>>;
+
 struct App {
+    home: PathBuf,
+    cwd: PathBuf,
     items: Vec<Item>,
     view: Vec<usize>,
     selected: usize,
@@ -83,16 +136,80 @@ struct App {
     page: usize,
     filter: String,
     editing: bool,
+    scope: Option<Scope>,
+    sort: Sort,
     storage: HashMap<PathBuf, Storage>,
-    pending: Option<(PathBuf, Receiver<String>)>,
+    measuring: Option<(PathBuf, Receiver<String>)>,
+    scan: Option<Scan>,
+    scanned: bool,
     message: Option<String>,
+    copy: Option<String>,
     tick: usize,
     quit: bool,
 }
 
+/// Version shown for an item: the pin read from the project once the full
+/// inventory arrives, otherwise the last recorded install.
+fn node_of(item: &Item) -> &str {
+    if item.node.is_empty() {
+        item.installed_node.as_deref().unwrap_or("")
+    } else {
+        &item.node
+    }
+}
+
+fn manager_of(item: &Item) -> &str {
+    if item.manager.is_empty() {
+        item.installed_manager.as_deref().unwrap_or("")
+    } else {
+        &item.manager
+    }
+}
+
+fn repo_name(common: &Path) -> String {
+    // `common` is the shared `.git` directory; name the repo by its parent.
+    let dir = if common.file_name().is_some_and(|n| n == ".git") {
+        common.parent().unwrap_or(common)
+    } else {
+        common
+    };
+    dir.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.display().to_string())
+}
+
+fn status_rank(status: &str) -> u8 {
+    match status {
+        "missing" | "invalid" | "changed" | "unreadable" => 0,
+        "stale" | "incomplete" => 1,
+        "active" | "ready (pnp)" | "ready (empty)" => 2,
+        "sleeping" => 3,
+        "unmanaged" | "discovered" => 4,
+        _ => 5,
+    }
+}
+
+/// Start discovery plus a full inventory on a separate registry connection so
+/// the UI thread never waits on the directory walk or hashing.
+fn spawn_scan(home: &Path, cwd: &Path) -> Scan {
+    let (tx, rx) = mpsc::channel();
+    let (home, cwd) = (home.to_path_buf(), cwd.to_path_buf());
+    thread::spawn(move || {
+        let result = (|| {
+            let db = Registry::open(&home)?;
+            db.discover(&cwd, SCAN_DEPTH)?;
+            db.inventory()
+        })();
+        let _ = tx.send(result.map_err(|err| format!("{err:#}")));
+    });
+    rx
+}
+
 impl App {
-    fn new(items: Vec<Item>) -> Self {
+    fn new(home: &Path, cwd: &Path, items: Vec<Item>) -> Self {
         let mut app = Self {
+            home: home.to_path_buf(),
+            cwd: cwd.to_path_buf(),
             items,
             view: Vec::new(),
             selected: 0,
@@ -100,110 +217,159 @@ impl App {
             page: 1,
             filter: String::new(),
             editing: false,
+            scope: None,
+            sort: Sort::Name,
             storage: HashMap::new(),
-            pending: None,
+            measuring: None,
+            scan: None,
+            scanned: false,
             message: None,
+            copy: None,
             tick: 0,
             quit: false,
         };
         app.rebuild(None);
+        app.rescan();
         app
     }
 
-    fn rebuild(&mut self, keep: Option<&PathBuf>) {
+    fn busy(&self) -> bool {
+        self.scan.is_some() || self.measuring.is_some()
+    }
+
+    fn rebuild(&mut self, keep: Option<&Path>) {
         let needle = self.filter.to_lowercase();
-        self.view = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                needle.is_empty()
-                    || format!(
-                        "{}\n{}\n{}\n{}\n{}",
-                        item.root.display(),
-                        item.node,
-                        item.manager,
-                        item.status,
-                        item.detail
-                    )
-                    .to_lowercase()
-                    .contains(&needle)
+        let items = &self.items;
+        self.view = (0..items.len())
+            .filter(|&i| {
+                let item = &items[i];
+                self.scope.as_ref().is_none_or(|s| s.matches(item))
+                    && (needle.is_empty() || haystack(item).contains(&needle))
             })
-            .map(|(i, _)| i)
             .collect();
+        match self.sort {
+            Sort::Name => (), // inventory is already ordered by root
+            Sort::Status => self
+                .view
+                .sort_by_key(|&i| (status_rank(&items[i].status), &items[i].root)),
+            Sort::Used => self
+                .view
+                .sort_by_key(|&i| (std::cmp::Reverse(items[i].last_used_unix), &items[i].root)),
+        }
         self.selected = keep
-            .and_then(|root| self.view.iter().position(|&i| &self.items[i].root == root))
+            .and_then(|root| self.view.iter().position(|&i| items[i].root == root))
             .unwrap_or(0)
             .min(self.view.len().saturating_sub(1));
-        self.offset = 0;
     }
 
     fn selected(&self) -> Option<&Item> {
         self.view.get(self.selected).map(|&i| &self.items[i])
     }
 
-    fn selection_root(&self) -> Option<PathBuf> {
+    fn keep(&self) -> Option<PathBuf> {
         self.selected().map(|item| item.root.clone())
     }
 
-    fn refresh(&mut self, db: &Registry) {
-        let keep = self.selection_root();
-        match db.inventory() {
+    fn rescan(&mut self) {
+        if self.scan.is_some() {
+            self.message = Some("scan already running…".into());
+            return;
+        }
+        self.scan = Some(spawn_scan(&self.home, &self.cwd));
+    }
+
+    fn poll_scan(&mut self) {
+        let Some(rx) = &self.scan else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("scan thread stopped".into()),
+        };
+        self.scan = None;
+        match result {
             Ok(items) => {
+                let keep = self.keep();
                 self.items = items;
-                self.rebuild(keep.as_ref());
+                self.scanned = true;
                 self.storage.clear();
-                self.pending = None;
-                self.message = Some(format!("refreshed · {} projects", self.items.len()));
+                self.measuring = None;
+                self.rebuild(keep.as_deref());
             }
-            Err(err) => self.message = Some(format!("refresh failed: {err:#}")),
+            Err(err) => self.message = Some(format!("scan failed: {err}")),
         }
     }
 
     fn measure(&mut self) {
-        if self.pending.is_some() {
+        if self.measuring.is_some() {
             self.message = Some("still measuring storage…".into());
             return;
         }
-        let Some(item) = self.selected() else {
+        let Some(root) = self.keep() else {
             return;
         };
-        let root = item.root.clone();
         if self.storage.contains_key(&root) {
             return;
         }
-        let (tx, rx) = mpsc::channel();
         let path = root.join("node_modules");
-        let present = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-        if !present {
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
             self.storage
                 .insert(root, Storage::Done("no node_modules".into()));
             return;
         }
+        let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let _ = tx.send(registry::tree_size(&path));
         });
         self.storage.insert(root.clone(), Storage::Measuring);
-        self.pending = Some((root, rx));
+        self.measuring = Some((root, rx));
     }
 
     fn poll_storage(&mut self) {
-        let Some((root, rx)) = self.pending.take() else {
+        let Some((root, rx)) = self.measuring.take() else {
             return;
         };
-        match rx.try_recv() {
-            Ok(size) => {
-                self.storage.insert(root, Storage::Done(size));
+        let done = match rx.try_recv() {
+            Ok(size) => size,
+            Err(TryRecvError::Disconnected) => "unavailable".into(),
+            Err(TryRecvError::Empty) => {
+                self.measuring = Some((root, rx));
+                return;
             }
-            Err(TryRecvError::Disconnected) => {
-                self.storage
-                    .insert(root, Storage::Done("unavailable".into()));
-            }
-            Err(TryRecvError::Empty) => self.pending = Some((root, rx)),
-        }
+        };
+        self.storage.insert(root, Storage::Done(done));
     }
 
-    fn handle_key(&mut self, key: KeyEvent, db: &Registry) {
+    fn set_scope(&mut self, scope: Option<Scope>) {
+        let keep = self.keep();
+        let same = self.scope == scope;
+        self.scope = if same { None } else { scope };
+        self.rebuild(keep.as_deref());
+    }
+
+    fn scope_from_selected(&mut self, key: char) {
+        let Some(item) = self.selected() else {
+            return;
+        };
+        let scope = match key {
+            'b' => match &item.checkout {
+                Some(c) => Some(Scope::Branch(c.branch.clone())),
+                None => return self.message = Some("not a git checkout".into()),
+            },
+            'w' => match &item.checkout {
+                Some(c) => Some(Scope::Repo(c.common.clone())),
+                None => return self.message = Some("not a git checkout".into()),
+            },
+            _ => match node_of(item) {
+                "" => return self.message = Some("no node version known yet".into()),
+                v => Some(Scope::Node(v.to_string())),
+            },
+        };
+        self.set_scope(scope);
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
         }
@@ -214,55 +380,102 @@ impl App {
             return;
         }
         if self.editing {
+            let keep = self.keep();
             match key.code {
                 KeyCode::Esc => {
                     self.editing = false;
                     self.filter.clear();
-                    self.rebuild(None);
                 }
-                KeyCode::Enter => self.editing = false,
+                KeyCode::Enter | KeyCode::Down | KeyCode::Up => self.editing = false,
                 KeyCode::Backspace => {
                     self.filter.pop();
-                    self.rebuild(None);
                 }
-                KeyCode::Char(c) if !ctrl && !c.is_control() => {
-                    self.filter.push(c);
-                    self.rebuild(None);
-                }
-                _ => (),
+                KeyCode::Char('u') if ctrl => self.filter.clear(),
+                KeyCode::Char(c) if !ctrl && !c.is_control() => self.filter.push(c),
+                _ => return,
             }
+            self.rebuild(keep.as_deref());
             return;
         }
         let len = self.view.len();
+        let last = len.saturating_sub(1);
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('j') | KeyCode::Down if len > 0 => {
-                self.selected = (self.selected + 1).min(len - 1);
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Esc if self.scope.is_some() || !self.filter.is_empty() => {
+                let keep = self.keep();
+                self.scope = None;
+                self.filter.clear();
+                self.rebuild(keep.as_deref());
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.selected = self.selected.saturating_sub(1);
+            KeyCode::Esc => self.quit = true,
+            KeyCode::Char('j') | KeyCode::Down => self.selected = (self.selected + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::PageDown => self.selected = (self.selected + self.page).min(last),
+            KeyCode::PageUp => self.selected = self.selected.saturating_sub(self.page),
+            KeyCode::Home | KeyCode::Char('g') => self.selected = 0,
+            KeyCode::End | KeyCode::Char('G') => self.selected = last,
+            KeyCode::Char('/' | 'f') => self.editing = true,
+            KeyCode::Enter | KeyCode::Char('i') => self.measure(),
+            KeyCode::Char('r') => self.rescan(),
+            KeyCode::Char('s') => {
+                let keep = self.keep();
+                self.sort = self.sort.next();
+                self.rebuild(keep.as_deref());
+                self.message = Some(format!("sorted by {}", self.sort.label()));
             }
-            KeyCode::PageDown if len > 0 => {
-                self.selected = (self.selected + self.page.max(1)).min(len - 1);
+            KeyCode::Char(c @ ('b' | 'v' | 'w')) => self.scope_from_selected(c),
+            KeyCode::Char('c') => {
+                if let Some(root) = self.keep() {
+                    let path = root.to_string_lossy();
+                    if path.chars().any(char::is_control) {
+                        self.message = Some(
+                            "Cannot print a path containing terminal control characters".into(),
+                        );
+                    } else {
+                        self.copy = Some(format!("cd {}", quote(&path)));
+                        self.quit = true;
+                    }
+                }
             }
-            KeyCode::PageUp => {
-                self.selected = self.selected.saturating_sub(self.page.max(1));
-            }
-            KeyCode::Home => self.selected = 0,
-            KeyCode::End if len > 0 => self.selected = len - 1,
-            KeyCode::Char('/') | KeyCode::Char('f') => self.editing = true,
-            KeyCode::Enter => self.measure(),
-            KeyCode::Char('r') => self.refresh(db),
             _ => (),
         }
     }
 }
 
+fn haystack(item: &Item) -> String {
+    let mut text = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        item.root.display(),
+        node_of(item),
+        manager_of(item),
+        item.status,
+        item.detail
+    );
+    if let Some(branch) = item.checkout.as_ref().and_then(|c| c.branch.as_deref()) {
+        text.push('\n');
+        text.push_str(branch);
+    }
+    text.to_lowercase()
+}
+
+/// POSIX single-quote unless the path is plainly safe.
+fn quote(text: &str) -> String {
+    let safe = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%~".contains(c));
+    if safe {
+        text.into()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
 fn status_color(status: &str) -> Color {
     match status {
-        "active" | "ready (pnp)" => Color::Green,
+        "active" | "ready (pnp)" | "ready (empty)" => Color::Green,
         "sleeping" | "stale" => Color::Yellow,
-        "missing" => Color::Red,
+        "missing" | "invalid" | "unreadable" => Color::Red,
         "incomplete" | "changed" => Color::Magenta,
         _ => Color::DarkGrey,
     }
@@ -306,8 +519,8 @@ fn fit_end(text: &str, max: usize) -> String {
     if width(text) <= max {
         return text.to_string();
     }
-    if max <= 1 {
-        return "…".into();
+    if max == 0 {
+        return String::new();
     }
     let mut tail = Vec::new();
     let mut used = 0;
@@ -330,33 +543,72 @@ fn padded(text: &str, max: usize) -> String {
     out
 }
 
+/// Path relative to the scan directory (or `~`) so the project name, not the
+/// shared prefix, uses the column.
+fn short_path(root: &Path, cwd: &Path, home: Option<&Path>) -> String {
+    if let Ok(rel) = root.strip_prefix(cwd) {
+        let rel = rel.display().to_string();
+        return if rel.is_empty() { ".".into() } else { rel };
+    }
+    if let Some(rel) = home.and_then(|h| root.strip_prefix(h).ok()) {
+        return format!("~/{}", rel.display());
+    }
+    root.display().to_string()
+}
+
+fn branch_label(item: &Item) -> String {
+    match &item.checkout {
+        Some(c) => {
+            let name = c.branch.as_deref().unwrap_or("(detached)");
+            if c.linked {
+                format!("{name} ⎇")
+            } else {
+                name.into()
+            }
+        }
+        None => String::new(),
+    }
+}
+
+/// Fixed column widths per terminal width; the project column takes the rest.
+/// Columns are dropped (least useful first) rather than overlapping.
 struct Columns {
     status: usize,
-    when: usize,
+    branch: usize,
     node: usize,
     manager: usize,
-    path: usize,
+    when: usize,
 }
 
-fn columns(width: usize) -> Option<Columns> {
-    if width < 60 {
-        return None;
+fn columns(w: usize) -> Columns {
+    let mut c = Columns {
+        status: 12,
+        branch: 18,
+        node: 10,
+        manager: 12,
+        when: 10,
+    };
+    // Keep at least 20 cells for the project.
+    let need = |c: &Columns| 2 + c.status + c.branch + c.node + c.manager + c.when + 20;
+    for drop in [3, 4, 2, 1] {
+        if need(&c) <= w {
+            break;
+        }
+        match drop {
+            3 => c.manager = 0,
+            4 => c.when = 0,
+            2 => c.node = 0,
+            _ => c.branch = 0,
+        }
     }
-    let (status, when, node, manager) = (12, 20, 9, 9);
-    Some(Columns {
-        status,
-        when,
-        node,
-        manager,
-        path: width.saturating_sub(2 + status + when + node + manager),
-    })
+    c
 }
 
-fn draw(storage: &Storage) -> String {
+fn draw(storage: Option<&Storage>) -> &str {
     match storage {
-        Storage::Unknown => "not measured".into(),
-        Storage::Measuring => "measuring…".into(),
-        Storage::Done(size) => size.clone(),
+        None => "Enter measures node_modules",
+        Some(Storage::Measuring) => "measuring…",
+        Some(Storage::Done(size)) => size,
     }
 }
 
@@ -364,234 +616,237 @@ fn render(app: &mut App, width: u16, height: u16) -> io::Result<()> {
     let mut out = io::stdout();
     queue!(out, Clear(ClearType::All), cursor::MoveTo(0, 0))?;
     let (w, h) = (width as usize, height as usize);
-    if w < MIN_WIDTH as usize || h < MIN_HEIGHT as usize {
-        queue!(out, Print(padded("terminal too small", w)))?;
+    if width < MIN_WIDTH || height < MIN_HEIGHT {
+        queue!(
+            out,
+            cursor::Hide,
+            Print(fit("terminal too small · q quits", w))
+        )?;
         return out.flush();
     }
     render_full(&mut out, app, w, h)
 }
 
+fn line(out: &mut impl io::Write, text: &str, w: usize, color: Option<Color>) -> io::Result<()> {
+    if let Some(color) = color {
+        queue!(out, SetForegroundColor(color))?;
+    }
+    queue!(
+        out,
+        Print(padded(text, w)),
+        ResetColor,
+        cursor::MoveToNextLine(1)
+    )
+}
+
 fn render_full(out: &mut impl io::Write, app: &mut App, w: usize, h: usize) -> io::Result<()> {
     let total = app.items.len();
     let shown = app.view.len();
-
-    let title = match app.selected() {
-        Some(item) => format!(
-            " nv dashboard  ·  {}  ·  node {}  ·  {} ",
-            clean(&item.status),
-            clean(&item.node),
-            clean(&item.manager)
-        ),
-        None => " nv dashboard ".to_string(),
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let cwd = match home.as_deref().and_then(|h| app.cwd.strip_prefix(h).ok()) {
+        Some(rel) => clean(&format!("~/{}", rel.display())),
+        None => clean(&app.cwd.display().to_string()),
     };
+
+    // Title: scope of the dashboard plus background state.
+    let state = if app.scan.is_some() {
+        format!("{} scanning", SPINNER[app.tick % SPINNER.len()])
+    } else if app.scanned {
+        "up to date".into()
+    } else {
+        "cached".into()
+    };
+    let title = format!(" nv · {cwd}");
+    let room = w.saturating_sub(width(&state) + 1);
     queue!(
         out,
         SetAttribute(Attribute::Bold),
         SetForegroundColor(Color::Cyan),
-        Print(padded(&title, w)),
-        ResetColor,
+        Print(padded(&fit_end(&title, room), room)),
         SetAttribute(Attribute::Reset),
+        SetForegroundColor(if app.scan.is_some() {
+            Color::Yellow
+        } else {
+            Color::DarkGrey
+        }),
+        Print(state),
+        Print(" "),
+        ResetColor,
         cursor::MoveToNextLine(1)
     )?;
 
+    // Status line: filter editor, message, or counts.
     if app.editing {
-        let text = format!("filter: {}", clean(&app.filter));
-        queue!(
-            out,
-            SetForegroundColor(Color::Yellow),
-            Print(padded(&text, w)),
-            ResetColor
-        )?;
-        let x = (width(&text) as u16).min(w.saturating_sub(1) as u16);
-        queue!(out, cursor::MoveTo(x, 1), cursor::Show)?;
+        let text = format!(" filter › {}", clean(&app.filter));
+        line(out, &text, w, Some(Color::Yellow))?;
+    } else if let Some(message) = &app.message {
+        line(out, &format!(" {}", clean(message)), w, Some(Color::Yellow))?;
     } else {
-        queue!(out, cursor::Hide)?;
-        if let Some(message) = &app.message {
-            queue!(
-                out,
-                SetForegroundColor(Color::Yellow),
-                Print(padded(&clean(message), w)),
-                ResetColor
-            )?;
-        } else {
-            let search = if app.filter.is_empty() {
-                format!(" {total} projects")
-            } else {
-                format!(
-                    " filter \"{}\" · {shown} of {total} projects",
-                    clean(&app.filter)
-                )
-            };
-            queue!(out, Print(padded(&search, w)))?;
+        let mut text = format!(" {shown} of {total} projects · sort {}", app.sort.label());
+        if let Some(scope) = &app.scope {
+            text.push_str(&format!(" · {}", clean(&scope.label())));
         }
+        if !app.filter.is_empty() {
+            text.push_str(&format!(" · \"{}\"", clean(&app.filter)));
+        }
+        line(out, &text, w, None)?;
     }
-    queue!(out, cursor::MoveToNextLine(1))?;
 
-    let rows = h.saturating_sub(6);
-    app.page = rows.max(1);
+    let c = columns(w);
+    let project = w.saturating_sub(2 + c.status + c.branch + c.node + c.manager + c.when);
+    let mut header = format!("  {}", padded("PROJECT", project));
+    for (label, cw) in [
+        ("STATUS", c.status),
+        ("BRANCH", c.branch),
+        ("NODE", c.node),
+        ("MANAGER", c.manager),
+        ("USED", c.when),
+    ] {
+        header.push_str(&padded(label, cw));
+    }
+    queue!(out, SetAttribute(Attribute::Bold))?;
+    line(out, &header, w, None)?;
+    queue!(out, SetAttribute(Attribute::Reset))?;
+
+    let rows = h.saturating_sub(6).max(1);
+    app.page = rows;
     if app.selected < app.offset {
         app.offset = app.selected;
-    } else if app.selected >= app.offset + app.page {
-        app.offset = app.selected + 1 - app.page;
+    } else if app.selected >= app.offset + rows {
+        app.offset = app.selected + 1 - rows;
     }
-    app.offset = app.offset.min(shown.saturating_sub(1));
-
-    let cols = columns(w);
-    let header = match &cols {
-        Some(c) => format!(
-            "  {:<sw$}{:<tw$}{:<nw$}{:<mw$}PATH",
-            "STATUS",
-            "LAST USED",
-            "NODE",
-            "MANAGER",
-            sw = c.status,
-            tw = c.when,
-            nw = c.node,
-            mw = c.manager
-        ),
-        None => "  STATUS  PATH".to_string(),
-    };
-    queue!(
-        out,
-        SetAttribute(Attribute::Bold),
-        Print(padded(&header, w)),
-        SetAttribute(Attribute::Reset),
-        cursor::MoveToNextLine(1)
-    )?;
+    app.offset = app.offset.min(shown.saturating_sub(rows));
 
     if shown == 0 {
-        let empty = if total == 0 {
-            "no projects recorded".to_string()
+        let (head, hint) = if total == 0 && app.scan.is_some() {
+            (
+                "Looking for package.json projects…",
+                "This is the first scan; results appear when it finishes.".to_string(),
+            )
+        } else if total == 0 {
+            (
+                "No projects found here yet.",
+                format!(
+                    "Run nv in a directory of checkouts, or nv scan <dir> (depth {SCAN_DEPTH} from {cwd})."
+                ),
+            )
         } else {
-            format!("no projects match \"{}\"", clean(&app.filter))
+            (
+                "No projects match.",
+                "Esc clears the filter and scope.".to_string(),
+            )
         };
-        queue!(
-            out,
-            cursor::MoveToNextLine(1),
-            Print(padded(&format!("   {empty}"), w)),
-            cursor::MoveToNextLine(1),
-            SetForegroundColor(Color::DarkGrey),
-            Print(padded("   / changes the filter, r refreshes, q quits", w)),
-            ResetColor
-        )?;
-        for _ in 0..rows.saturating_sub(2) {
-            queue!(out, cursor::MoveToNextLine(1))?;
-        }
+        queue!(out, cursor::MoveToNextLine(1))?;
+        line(out, &format!("   {head}"), w, None)?;
+        line(out, &format!("   {hint}"), w, Some(Color::DarkGrey))?;
     } else {
-        for row in 0..rows {
-            let index = app.offset + row;
-            if index >= shown {
-                queue!(out, cursor::MoveToNextLine(1))?;
-                continue;
-            }
+        for index in app.offset..(app.offset + rows).min(shown) {
             let item = &app.items[app.view[index]];
             let active = index == app.selected;
             if active {
                 queue!(out, SetAttribute(Attribute::Reverse))?;
             }
+            let path = short_path(&item.root, &app.cwd, home.as_deref());
+            let path = fit_end(&clean(&path), project.saturating_sub(1));
             queue!(
                 out,
                 Print(if active { "› " } else { "  " }),
-                SetForegroundColor(status_color(&item.status))
+                Print(padded(&path, project)),
+                SetForegroundColor(status_color(&item.status)),
+                Print(padded(&clean(&item.status), c.status)),
+                ResetColor
             )?;
-            match &cols {
-                Some(c) => {
-                    let path = fit_end(&clean(&item.root.display().to_string()), c.path);
-                    queue!(
-                        out,
-                        Print(padded(&clean(&item.status), c.status)),
-                        ResetColor,
-                        Print(padded(&clean(&item.last_used), c.when)),
-                        Print(padded(&clean(&item.node), c.node)),
-                        Print(padded(&clean(&item.manager), c.manager)),
-                        Print(padded(&path, c.path))
-                    )?;
-                }
-                None => {
-                    let status_w = 12.min(w.saturating_sub(4));
-                    let path = fit_end(
-                        &clean(&item.root.display().to_string()),
-                        w.saturating_sub(2 + status_w),
-                    );
-                    queue!(
-                        out,
-                        Print(padded(&clean(&item.status), status_w)),
-                        ResetColor,
-                        Print(padded(&path, w.saturating_sub(2 + status_w)))
-                    )?;
+            let mut cells = String::new();
+            for (text, cw) in [
+                (branch_label(item), c.branch),
+                (node_of(item).to_string(), c.node),
+                (manager_of(item).to_string(), c.manager),
+                (item.last_used.clone(), c.when),
+            ] {
+                if cw > 0 {
+                    cells.push_str(&padded(&clean(&text), cw.saturating_sub(1)));
+                    cells.push(' ');
                 }
             }
             queue!(
                 out,
+                Print(cells),
                 SetAttribute(Attribute::Reset),
                 cursor::MoveToNextLine(1)
             )?;
         }
     }
 
-    // Details: project path, detail plus storage, then the key hint.
+    // Details: full path, checkout context, detail and storage, then keys.
     queue!(out, cursor::MoveTo(0, h.saturating_sub(3) as u16))?;
     if let Some(item) = app.selected() {
-        let root = clean(&item.root.display().to_string());
-        let detail = clean(&item.detail);
-        let storage = draw(app.storage.get(&item.root).unwrap_or(&Storage::Unknown));
-        queue!(
-            out,
-            SetAttribute(Attribute::Bold),
-            Print(padded(&fit_end(&root, w), w)),
-            SetAttribute(Attribute::Reset),
-            cursor::MoveToNextLine(1),
-            SetForegroundColor(Color::DarkGrey),
-            Print(padded(&fit(&format!("{storage}  ·  {detail}"), w), w)),
-            ResetColor,
-            cursor::MoveToNextLine(1)
-        )?;
+        let mut context = clean(&item.root.display().to_string());
+        if let Some(co) = &item.checkout {
+            let kind = if co.linked { "worktree of" } else { "repo" };
+            context = format!("{context}  ·  {kind} {}", clean(&repo_name(&co.common)));
+        }
+        queue!(out, SetAttribute(Attribute::Bold))?;
+        line(out, &fit_end(&context, w), w, None)?;
+        queue!(out, SetAttribute(Attribute::Reset))?;
+        let mut detail = draw(app.storage.get(&item.root)).to_string();
+        if !item.detail.is_empty() {
+            detail = format!("{detail}  ·  {}", clean(&item.detail));
+        }
+        line(out, &detail, w, Some(Color::DarkGrey))?;
     } else {
         queue!(out, cursor::MoveToNextLine(2))?;
     }
-    let spin = if app.pending.is_some() {
-        SPINNER[app.tick % SPINNER.len()]
+    const FULL: &str =
+        " jk move  / filter  s sort  b branch  v node  w worktrees  ⏎ size  r rescan  c cd  q quit";
+    const SHORT: &str = " / filter  s sort  w worktrees  ⏎ size  r rescan  c cd  q quit";
+    let hint = if app.editing {
+        " type to filter · Enter done · Esc clear · ^U erase"
+    } else if width(FULL) <= w {
+        FULL
+    } else if width(SHORT) <= w {
+        SHORT
     } else {
-        ' '
+        " / filter  w repo  q quit"
     };
-    let hint = format!(" {spin} ↑↓/jk move  Enter inspect  / filter  r refresh  q quit");
     queue!(
         out,
         SetForegroundColor(Color::DarkGrey),
-        Print(padded(&fit(&hint, w), w)),
+        Print(padded(hint, w)),
         ResetColor
     )?;
+    if app.editing {
+        let x = width(&format!(" filter › {}", clean(&app.filter))).min(w.saturating_sub(1));
+        queue!(out, cursor::MoveTo(x as u16, 1), cursor::Show)?;
+    } else {
+        queue!(out, cursor::Hide)?;
+    }
     out.flush()
 }
 
-pub fn run(db: &Registry) -> Result<()> {
-    let items = db.inventory().context("reading project inventory")?;
-    let mut app = App::new(items);
+pub fn run(home: &Path, cwd: &Path) -> Result<()> {
+    let items = Registry::open(home)
+        .and_then(|db| db.cached_inventory())
+        .context("reading cached project inventory")?;
+    let mut app = App::new(home, cwd, items);
     let mut screen = Screen::enter()?;
-    let result = event_loop(&mut app, db);
+    let result = event_loop(&mut app);
     screen.restore();
+    if let Some(command) = app.copy.filter(|_| result.is_ok()) {
+        println!("{command}");
+    }
     result
 }
 
-fn event_loop(app: &mut App, db: &Registry) -> Result<()> {
+fn event_loop(app: &mut App) -> Result<()> {
     loop {
+        app.poll_scan();
         app.poll_storage();
         let (width, height) = terminal::size().unwrap_or((80, 24));
         render(app, width, height).context("drawing dashboard")?;
-        if app.quit {
-            return Ok(());
-        }
-        let ready = if app.pending.is_some() {
-            event::poll(POLL).context("polling terminal")?
-        } else {
-            true
-        };
-        if ready {
-            match event::read().context("reading terminal event")? {
-                Event::Key(key) => app.handle_key(key, db),
-                Event::Resize(..) => (),
-                _ => (),
-            }
+        // Block on input when idle; wake for spinner and results while busy.
+        let ready = !app.busy() || event::poll(POLL).context("polling terminal")?;
+        if ready && let Event::Key(key) = event::read().context("reading terminal event")? {
+            app.handle_key(key);
         }
         app.tick = app.tick.wrapping_add(1);
         if app.quit {

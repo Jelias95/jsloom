@@ -52,7 +52,7 @@ pub fn env_script(home: &Path, off: bool) -> Result<()> {
 }
 
 pub fn selection(cwd: &Path, preferred: Option<&str>) -> Result<(String, Option<String>)> {
-    if cwd.ancestors().any(|p| p.join("package.json").is_file()) {
+    if project::nearest(cwd).is_some() {
         let p = Project::find(cwd, preferred)?;
         return Ok((p.node, Some(p.manager)));
     }

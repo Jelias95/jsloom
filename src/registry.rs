@@ -43,6 +43,7 @@ pub struct Item {
     pub installed_manager: Option<String>,
     pub status: String,
     pub last_used: String,
+    pub last_used_unix: Option<i64>,
     pub detail: String,
     pub checkout: Option<crate::discovery::Checkout>,
 }
@@ -71,8 +72,8 @@ impl Registry {
         let conn = Connection::open(home.join(DB_NAME))
             .with_context(|| format!("opening registry in {}", home.display()))?;
         conn.busy_timeout(Duration::from_secs(10))?;
-        if conn.pragma_query_value(None,"user_version", |row| row.get::<_,i64>(0))? >= 1 {
-            return Ok(Self { home,conn });
+        if conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? >= 1 {
+            return Ok(Self { home, conn });
         }
         // Serialise first use across multiple agents. SQLite's initial WAL
         // transition can otherwise fail with BUSY before the schema exists.
@@ -169,18 +170,27 @@ impl Registry {
         Ok(entry.stamp)
     }
 
-    pub fn empty_install(&self, root:&Path) -> Result<bool> {
-        Ok(self.load_entry(utf8_path(root)?)?.is_some_and(|e|status(&e)=="ready (empty)"))
+    pub fn empty_install(&self, root: &Path) -> Result<bool> {
+        Ok(self
+            .load_entry(utf8_path(root)?)?
+            .is_some_and(|e| status(&e) == "ready (empty)"))
     }
 
     /// A warm launch should not issue a durable commit on each invocation.
     /// Coalescing is conservative: inactive cleanup grants the same grace.
     pub fn current(&self, root: &Path, stamp: &str) -> Result<bool> {
-        let Some(entry) = self.load_entry(utf8_path(root)?)? else { return Ok(false) };
-        if entry.stamp.as_deref() != Some(stamp) ||
-            !matches!(status(&entry), "active" | "ready (pnp)" | "ready (empty)") { return Ok(false); }
+        let Some(entry) = self.load_entry(utf8_path(root)?)? else {
+            return Ok(false);
+        };
+        if entry.stamp.as_deref() != Some(stamp)
+            || !matches!(status(&entry), "active" | "ready (pnp)" | "ready (empty)")
+        {
+            return Ok(false);
+        }
         let now = now_unix();
-        if entry.last_used > now - ACTIVITY_WINDOW { return Ok(true); }
+        if entry.last_used > now - ACTIVITY_WINDOW {
+            return Ok(true);
+        }
         self.conn.execute(
             "UPDATE projects SET last_used = ?2 WHERE root = ?1 AND last_used <= ?3",
             params![utf8_path(root)?, now, now - ACTIVITY_WINDOW],
@@ -246,27 +256,47 @@ impl Registry {
         let mut query = self.conn.prepare(
             "SELECT roots.root,p.node,p.manager,p.last_used
              FROM (SELECT root FROM projects UNION SELECT root FROM discovered) AS roots
-             LEFT JOIN projects p ON p.root=roots.root ORDER BY roots.root"
+             LEFT JOIN projects p ON p.root=roots.root ORDER BY roots.root",
         )?;
         let rows = query.query_map([], |row| {
             let last: Option<i64> = row.get(3)?;
             Ok(Item {
-                root: PathBuf::from(row.get::<_,String>(0)?),
-                node: String::new(), manager: String::new(),
-                installed_node: row.get(1)?, installed_manager: row.get(2)?,
-                last_used: last.map(|time| age(time,now)).unwrap_or_else(|| "never".into()),
-                detail: String::new(), status: "cached".into(), checkout: None,
+                root: PathBuf::from(row.get::<_, String>(0)?),
+                node: String::new(),
+                manager: String::new(),
+                installed_node: row.get(1)?,
+                installed_manager: row.get(2)?,
+                last_used: last
+                    .map(|time| age(time, now))
+                    .unwrap_or_else(|| "never".into()),
+                last_used_unix: last,
+                detail: String::new(),
+                status: "cached".into(),
+                checkout: None,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn inventory(&self) -> Result<Vec<Item>> {
+        self.live_inventory(None)
+    }
+
+    fn live_inventory(&self, common: Option<&Path>) -> Result<Vec<Item>> {
         let now = now_unix();
-        let mut managed: std::collections::HashMap<_,_> = self.load_all()?.into_iter()
-            .map(|entry|(entry.root.clone(),entry)).collect();
+        let mut managed: std::collections::HashMap<_, _> = self
+            .load_all()?
+            .into_iter()
+            .map(|entry| (entry.root.clone(), entry))
+            .collect();
         let mut items = Vec::new();
         for root in self.inventory_roots()? {
+            let checkout = crate::discovery::checkout(&root);
+            if let Some(common) = common
+                && !checkout.as_ref().is_some_and(|c| c.common == common)
+            {
+                continue;
+            }
             let entry = managed.remove(utf8_path(&root)?);
             let mut item = Item {
                 node: String::new(),
@@ -278,8 +308,9 @@ impl Registry {
                     .as_ref()
                     .map(|e| age(e.last_used, now))
                     .unwrap_or_else(|| "never".into()),
+                last_used_unix: entry.as_ref().map(|e| e.last_used),
                 detail: String::new(),
-                checkout: crate::discovery::checkout(&root),
+                checkout,
                 root,
             };
             let path = &item.root;
@@ -336,11 +367,14 @@ impl Registry {
     }
 
     pub fn list(&self, json: bool, worktrees: Option<&Path>, cached: bool) -> Result<()> {
-        let mut entries = if cached { self.cached_inventory()? } else { self.inventory()? };
-        if let Some(common) = worktrees {
-            entries.retain(|e|e.checkout.as_ref().is_some_and(|c| c.common==common));
+        let entries = if cached {
+            self.cached_inventory()?
+        } else {
+            self.live_inventory(worktrees)?
+        };
+        if json {
+            return crate::json(&entries);
         }
-        if json { return crate::json(&entries); }
         if entries.is_empty() {
             println!("no projects recorded");
             return Ok(());
@@ -354,7 +388,10 @@ impl Registry {
                     safe(e.installed_node.as_deref().unwrap_or(&e.node)),
                     safe(e.installed_manager.as_deref().unwrap_or(&e.manager)),
                     e.last_used.clone(),
-                    e.checkout.as_ref().map(|c|safe(c.branch.as_deref().unwrap_or("detached"))).unwrap_or_default(),
+                    e.checkout
+                        .as_ref()
+                        .map(|c| safe(c.branch.as_deref().unwrap_or("detached")))
+                        .unwrap_or_default(),
                     e.status.clone(),
                 ]
             })
@@ -652,9 +689,13 @@ fn missing(path: &Path) -> bool {
 
 const ACTIVITY_WINDOW: i64 = 300;
 
-fn inactive_cutoff(days:u64)->i64 {
-    if days == 0 { return now_unix(); }
-    now_unix().saturating_sub((days as i64).saturating_mul(86_400)).saturating_sub(ACTIVITY_WINDOW)
+fn inactive_cutoff(days: u64) -> i64 {
+    if days == 0 {
+        return now_unix();
+    }
+    now_unix()
+        .saturating_sub((days as i64).saturating_mul(86_400))
+        .saturating_sub(ACTIVITY_WINDOW)
 }
 
 fn status(entry: &Entry) -> &'static str {

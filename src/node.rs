@@ -6,6 +6,12 @@
 //! `<home>/runtimes` and published with a single `rename`, so a partially
 //! written install is never visible. Downloads are serialised with a file
 //! lock; reuse never takes it, so a warm call touches only local files.
+//!
+//! [`ensure`] may instead borrow a compatible fnm, nvm or system install in
+//! place (see [`external`]); [`ensure_managed`] and `NV_MANAGED_ONLY=1`
+//! always return an nv-owned runtime.
+
+mod external;
 
 use anyhow::{Context, Result, bail, ensure};
 use node_semver::{Range, Version};
@@ -440,15 +446,32 @@ fn install(home: &Path, version: &Version, lts: Option<&str>) -> Result<Node> {
         .with_context(|| format!("node v{value} is incomplete in {}", dest.display()))
 }
 
-/// Returns a managed Node.js runtime for `spec`, installing it if needed.
+/// Returns a Node.js runtime for `spec`: a matching managed runtime, else the
+/// highest matching fnm/nvm/system release borrowed read-only in place, else a
+/// fresh managed install. Borrowed runtimes are never owned, touched or kept;
+/// callers needing durability (`nv install`, tool launchers) must use
+/// [`ensure_managed`].
 ///
 /// `spec` accepts `lts/*`, `lts/<codename>`, `node`, `stable`, exact versions
 /// with or without a `v` prefix, partial versions and semver ranges. Only
 /// stable official releases are considered and only Linux x64/arm64 is
 /// supported. Invalid specs are rejected before any file or network access.
-/// An installed runtime matching `spec` is reused without network access, and
-/// installation is serialised across processes and published atomically.
 pub fn ensure(home: &Path, spec: &str) -> Result<Node> {
+    for_project(home, spec, true)
+}
+
+pub fn for_project(home: &Path, spec: &str, allow_install: bool) -> Result<Node> {
+    resolve(home, spec, !external::disabled(), allow_install)
+}
+
+/// Returns an nv-owned runtime for `spec`, installing it if needed. An
+/// installed runtime matching `spec` is reused without network access, and
+/// installation is serialised across processes and published atomically.
+pub fn ensure_managed(home: &Path, spec: &str) -> Result<Node> {
+    resolve(home, spec, false, true)
+}
+
+fn resolve(home: &Path, spec: &str, borrow: bool, allow_install: bool) -> Result<Node> {
     ensure!(
         home.is_absolute(),
         "nv home must be an absolute path: {}",
@@ -456,13 +479,16 @@ pub fn ensure(home: &Path, spec: &str) -> Result<Node> {
     );
     let parsed = parse_spec(spec)?;
     let target = target()?;
-    fs::create_dir_all(home)?;
     // Reuse installed versions even when the release index is stale or absent.
     if let Some(node) =
         pick(&scan(home), &parsed, target).and_then(|version| installed(home, &version))
     {
         return Ok(node);
     }
+    if borrow && let Some(node) = external::resolve(&parsed) {
+        return Ok(node);
+    }
+    ensure!(allow_install, "Node {spec} not installed; run nv sync");
     let entries = index(home)?;
     let version = pick(&entries, &parsed, target)
         .with_context(|| format!("no stable Node release matches {spec:?}"))?;

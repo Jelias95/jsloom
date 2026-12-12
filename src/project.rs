@@ -1,3 +1,4 @@
+use crate::workspace::Members;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -5,7 +6,6 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-use crate::workspace::Members;
 
 const LOCKS: &[(&str, &str)] = &[
     ("npm-shrinkwrap.json", "npm"),
@@ -54,8 +54,20 @@ fn declared_runtime(data: &Value) -> Option<&str> {
     None
 }
 
+pub fn nearest(start: &Path) -> Option<&Path> {
+    for dir in start.ancestors() {
+        if dir.join("package.json").is_file() {
+            return Some(dir);
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    None
+}
+
 pub fn pin_root(start: &Path) -> Result<PathBuf> {
-    if !start.ancestors().any(|p| p.join("package.json").is_file()) {
+    if nearest(start).is_none() {
         return Ok(start.into());
     }
     let root = Project::find(start, None)?.root;
@@ -150,32 +162,55 @@ fn manager(dir: &Path, data: &Value, preferred: Option<&str>) -> Result<String> 
 
 // Stop at a checkout boundary, even in a .worktrees directory nested
 // inside another workspace with its own lockfile.
-fn workspace_parent(package: &Path, data:&Value) -> Result<Option<(PathBuf,Value)>> {
-    if workspace(package,data) || package.join(".git").exists()
-        || LOCKS.iter().any(|(file,_)|package.join(file).is_file()) { return Ok(None); }
+fn workspace_parent<'a>(
+    package: &'a Path,
+    data: &Value,
+) -> Result<Option<(&'a Path, Value, Members)>> {
+    if workspace(package, data)
+        || package.join(".git").exists()
+        || LOCKS.iter().any(|(file, _)| package.join(file).is_file())
+    {
+        return Ok(None);
+    }
     for dir in package.ancestors().skip(1) {
         if dir.join("package.json").is_file() {
             let parent = manifest(dir)?;
-            if workspace(dir,&parent) {return Ok(Some((dir.into(),parent)));}
+            if workspace(dir, &parent) {
+                let members = Members::from_manifest(dir, &parent);
+                if members.includes(package.strip_prefix(dir)?) {
+                    return Ok(Some((dir, parent, members)));
+                }
+            }
         }
-        if dir.join(".git").exists() { break; }
+        if dir.join(".git").exists() {
+            break;
+        }
     }
     Ok(None)
 }
 
-pub fn root_for(package:&Path)->Result<PathBuf> {
-    if package.join(".git").exists() {return Ok(package.into());}
-    Ok(workspace_parent(package,&manifest(package)?)?.map_or_else(||package.to_path_buf(), |(root,_)|root))
+pub fn root_for(package: &Path) -> Result<PathBuf> {
+    if package.join(".git").exists() {
+        return Ok(package.into());
+    }
+    Ok(workspace_parent(package, &manifest(package)?)?
+        .map_or(package, |(root, _, _)| root)
+        .to_owned())
 }
 
 impl Project {
     pub fn find(start: &Path, preferred: Option<&str>) -> Result<Self> {
-        let package = start.ancestors().take_while(|p| !p.join(".git").exists() || p.join("package.json").is_file())
-            .find(|p| p.join("package.json").is_file())
-            .context("no package.json found; run `nv init` first")?;
+        let package = nearest(start).context("no package.json found; run `nv init` first")?;
         let mut package_data = manifest(package)?;
-        let parent = workspace_parent(package,&package_data)?;
-        let (root,data) = parent.as_ref().map_or((package,&package_data),|(path,value)|(path.as_path(),value));
+        let parent = workspace_parent(package, &package_data)?;
+        let (root, data, members) = match parent {
+            Some((root, ref data, members)) => (root, data, members),
+            None => (
+                package,
+                &package_data,
+                Members::from_manifest(package, &package_data),
+            ),
+        };
         let mut node = None;
         for dir in root.ancestors() {
             node = node_spec(dir, if dir == root { data } else { &Value::Null })?;
@@ -195,8 +230,11 @@ impl Project {
             package: package.into(),
             node,
             manager: manager(root, data, preferred)?,
-            members: Members::from_manifest(root, data),
-            scripts: package_data.get_mut("scripts").map(Value::take).unwrap_or_default(),
+            members,
+            scripts: package_data
+                .get_mut("scripts")
+                .map(Value::take)
+                .unwrap_or_default(),
         })
     }
 
@@ -204,9 +242,21 @@ impl Project {
         LOCKS.iter().any(|(file, _)| self.root.join(file).is_file())
     }
 
+    pub fn script_names(&self) -> impl Iterator<Item = &str> {
+        self.scripts
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, cmd)| !name.starts_with('-') && cmd.is_string())
+            .map(|(name, _)| name.as_str())
+    }
+
     pub fn script(&self, name: &str) -> Result<()> {
         if name.starts_with('-') || !self.scripts[name].is_string() {
-            bail!("no script {name:?} in {}", self.package.display());
+            bail!(
+                "no script {name:?} in {}; use `nv run` to list scripts",
+                self.package.display()
+            );
         }
         Ok(())
     }

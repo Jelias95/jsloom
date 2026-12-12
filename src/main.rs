@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 use manager::Manager;
 use project::Project;
 use registry::Registry;
-use session::{exclusive as project_lock,lease, handoff, ProjectGuard};
+use session::{ProjectGuard, exclusive as project_lock, handoff, lease};
 use std::{
     env,
     ffi::OsString,
@@ -69,7 +69,10 @@ enum Action {
     /// Resolve node@<version> and write an exact .node-version.
     Pin { spec: String },
     /// Show project selection without downloading or running code.
-    Info { #[arg(long)] json:bool },
+    Info {
+        #[arg(long)]
+        json: bool,
+    },
     /// Check recorded environments for missing or stale dependencies.
     Doctor {
         #[arg(long)]
@@ -79,17 +82,18 @@ enum Action {
     },
     /// Install dependencies even if the project looks current.
     Sync,
-    /// Sync when necessary, then run a package script.
+    /// List scripts, or sync when necessary and run a package script.
     Run {
-        /// Fail if dependency synchronization is required.
+        /// Require an existing runtime, manager and up-to-date install.
         #[arg(long)]
         no_sync: bool,
-        script: String,
+        script: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
     /// Launch a project's installed executable without fetching a standalone package.
     Exec {
+        /// Require an existing runtime, manager and up-to-date install.
         #[arg(long)]
         no_sync: bool,
         binary: String,
@@ -137,7 +141,10 @@ enum Action {
         cached: bool,
     },
     /// Discover and list this Git repository's linked checkouts and their projects.
-    Worktrees { #[arg(long)] json: bool },
+    Worktrees {
+        #[arg(long)]
+        json: bool,
+    },
     /// Measure allocated storage, counting hardlinks once.
     Storage,
     /// Preview removing a registered root node_modules. Use --apply to remove it.
@@ -170,9 +177,9 @@ fn days(s: &str) -> Result<u64, String> {
         .ok_or_else(|| "expected days, e.g. 90d".into())
 }
 
-fn json(value:&impl serde::Serialize)->Result<()> {
+fn json(value: &impl serde::Serialize) -> Result<()> {
     let mut out = std::io::stdout().lock();
-    serde_json::to_writer(&mut out,value)?;
+    serde_json::to_writer(&mut out, value)?;
     writeln!(out)?;
     Ok(())
 }
@@ -183,7 +190,7 @@ fn has_install(root: &Path) -> bool {
         || root.join(".pnp.js").is_file()
 }
 
-fn inspect(db: &Registry, project: &Project, doctor: bool, machine:bool) -> Result<()> {
+fn inspect(db: &Registry, project: &Project, doctor: bool, machine: bool) -> Result<()> {
     let stamp = db.stamp(&project.root)?;
     let previous = stamp
         .as_deref()
@@ -191,21 +198,23 @@ fn inspect(db: &Registry, project: &Project, doctor: bool, machine:bool) -> Resu
         .and_then(|(node, rest)| Some((node, rest.split_once(':')?.0)));
     let state = match previous {
         None => "not synced",
-        Some(_) if !has_install(&project.root) && !db.empty_install(&project.root)? => "missing dependencies",
+        Some(_) if !has_install(&project.root) && !db.empty_install(&project.root)? => {
+            "missing dependencies"
+        }
         Some((node, pm)) if project.stamp(node, pm)? != stamp.as_deref().unwrap() => {
             "inputs changed"
         }
         _ => "ready",
     };
     if machine {
-        let scripts=project.scripts.as_object().map(|s| s.keys().collect::<Vec<_>>()).unwrap_or_default();
+        let scripts = project.script_names().collect::<Vec<_>>();
         json(&serde_json::json!({
             "root":project.root, "package":project.package, "scripts":scripts,
             "node":project.node, "manager":project.manager, "status":state,
             "installed_node":previous.map(|p|p.0), "installed_manager":previous.map(|p|p.1),
             "checkout":discovery::checkout(&project.root)
         }))?;
-        ensure!(!doctor || state=="ready","{state}; run nv sync");
+        ensure!(!doctor || state == "ready", "{state}; run nv sync");
         return Ok(());
     }
     println!(
@@ -229,53 +238,93 @@ fn exit(status: ExitStatus) -> ExitCode {
     )
 }
 
-fn outdated(home:&Path,project:&Project)->Result<ExitCode> {
-    let _lock=project_lock(home,&project.root)?;
-    let node=node::ensure(home,&project.node)?;
-    let manager=Manager::ensure(home,&node,&project.manager)?;
-    if manager.name=="yarn" && !manager.id.starts_with("yarn@1.") {
+fn outdated(home: &Path, project: &Project) -> Result<ExitCode> {
+    let _lock = project_lock(home, &project.root)?;
+    let node = node::ensure(home, &project.node)?;
+    let manager = Manager::ensure(home, &node, &project.manager)?;
+    if manager.name == "yarn" && !manager.id.starts_with("yarn@1.") {
         bail!("modern Yarn has no native outdated command");
     }
-    Ok(exit(manager.cmd(home,&node,&project.package)?.arg("outdated").status()?))
+    Ok(exit(
+        manager
+            .cmd(home, &node, &project.package)?
+            .arg("outdated")
+            .status()?,
+    ))
 }
 
-fn execute(home:&Path, db:Registry, project:&Project, action:&Action, usage:&File)->Result<ExitCode> {
-    if let Action::Run{script,..}=action { project.script(script)?; }
-    let root=&project.root;
-    let launch=matches!(action,Action::Run{..}|Action::Exec{..});
-    let guard=ProjectGuard::acquire(home,root,launch)?;
-    let node=node::ensure(home,&project.node)?;
-    let manager=Manager::ensure(home,&node,&project.manager)?;
-    let warm = launch && db.current(root,&project.stamp(&node.version,&manager.id)?)?;
-    if !warm {
-        ensure!(!matches!(action, Action::Run{no_sync:true,..}|Action::Exec{no_sync:true,..}), "dependencies not current in {}; run nv sync",root.display());
-        guard.exclusive(root)?;
-        let previous=db.stamp(root)?;
-        db.invalidate(root)?;
-        if let Action::Add{packages,..}|Action::Remove{packages}=action {
-            let mut cmd=manager.cmd(home,&node,&project.package)?;
-            cmd.env("NV_INSTALL_ROOT",root).arg(match (action,manager.name=="npm") {
-                (Action::Add{..},true)=>"install",
-                (Action::Add{..},false)=>"add",
-                (_,true)=>"uninstall",
-                (_,false)=>"remove",
-            });
-            if matches!(action,Action::Add{dev:true,..}) {cmd.arg("-D");}
-            manager::check(cmd.args(packages).status()?,"dependency edit")?;
-        } else {
-            let rebuild=previous.as_deref().and_then(|s|s.split_once(':')).is_some_and(|(old,_)|old!=node.version);
-            manager.install(home,&node,project,rebuild)?;
-        }
-        db.record(root,&node.version,&manager.id,&project.stamp(&node.version,&manager.id)?)?;
+fn execute(
+    home: &Path,
+    db: Registry,
+    project: &Project,
+    action: &Action,
+    usage: &File,
+) -> Result<ExitCode> {
+    if let Action::Run {
+        script: Some(script),
+        ..
+    } = action
+    {
+        project.script(script)?;
     }
-    let command=match action {
-        Action::Run{script,args,..}=>manager.run(home,&node,&project.package,script,args)?,
-        Action::Exec{binary,args,..}=>manager.local(home,&node,project,binary,args)?,
-        _=>return Ok(ExitCode::SUCCESS),
+    let root = &project.root;
+    let launch = matches!(action, Action::Run { .. } | Action::Exec { .. });
+    let guard = ProjectGuard::acquire(home, root, launch)?;
+    let allow_install = !matches!(
+        action,
+        Action::Run { no_sync: true, .. } | Action::Exec { no_sync: true, .. }
+    );
+    let node = node::for_project(home, &project.node, allow_install)?;
+    let manager = Manager::for_project(home, &node, &project.manager, allow_install)?;
+    let warm = launch && db.current(root, &project.stamp(&node.version, &manager.id)?)?;
+    if !warm {
+        ensure!(
+            allow_install,
+            "dependencies not current in {}; run nv sync",
+            root.display()
+        );
+        guard.exclusive(root)?;
+        let previous = db.stamp(root)?;
+        db.invalidate(root)?;
+        if let Action::Add { packages, .. } | Action::Remove { packages } = action {
+            let mut cmd = manager.cmd(home, &node, &project.package)?;
+            cmd.env("NV_INSTALL_ROOT", root)
+                .arg(match (action, manager.name == "npm") {
+                    (Action::Add { .. }, true) => "install",
+                    (Action::Add { .. }, false) => "add",
+                    (_, true) => "uninstall",
+                    (_, false) => "remove",
+                });
+            if matches!(action, Action::Add { dev: true, .. }) {
+                cmd.arg("-D");
+            }
+            manager::check(cmd.args(packages).status()?, "dependency edit")?;
+        } else {
+            let rebuild = previous
+                .as_deref()
+                .and_then(|s| s.split_once(':'))
+                .is_some_and(|(old, _)| old != node.version);
+            manager.install(home, &node, project, rebuild)?;
+        }
+        db.record(
+            root,
+            &node.version,
+            &manager.id,
+            &project.stamp(&node.version, &manager.id)?,
+        )?;
+    }
+    let command = match action {
+        Action::Run {
+            script: Some(script),
+            args,
+            ..
+        } => manager.run(home, &node, &project.package, script, args)?,
+        Action::Exec { binary, args, .. } => manager.local(home, &node, project, binary, args)?,
+        _ => return Ok(ExitCode::SUCCESS),
     };
     drop(db);
-    let active=guard.running()?;
-    handoff(command,&[usage,&active])
+    let active = guard.running()?;
+    handoff(command, &[usage, &active])
 }
 
 fn init(home: &Path, cwd: &Path, preferred: Option<&str>) -> Result<()> {
@@ -340,12 +389,11 @@ fn used_runtime(dir: &Path) {
     }
 }
 
-
 fn run() -> Result<ExitCode> {
     if let Some(name) = shell::invoked_as() {
         let home = home()?;
         let usage = lease(&home, false)?;
-        return handoff(shell::dispatch(&home,name)?,&[&usage]);
+        return handoff(shell::dispatch(&home, name)?, &[&usage]);
     }
     let cli = Cli::parse();
     let action = cli.action.unwrap_or(Action::Dashboard);
@@ -358,41 +406,52 @@ fn run() -> Result<ExitCode> {
     let find = || Project::find(&cwd, preferred);
     match &action {
         Action::Dashboard if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() => {
-            dashboard::run(&home,&cwd)?;
+            dashboard::run(&home, &cwd)?;
             return Ok(ExitCode::SUCCESS);
         }
-        Action::Env{off} => {
-            shell::env_script(&home,*off)?;
+        Action::Env { off } => {
+            shell::env_script(&home, *off)?;
             return Ok(ExitCode::SUCCESS);
         }
-        Action::Node{args}|Action::X{args}=>{
-            let usage=lease(&home,false)?;
-            let (spec,_)=shell::selection(&cwd,preferred)?;
-            let node=node::ensure(&home,&spec)?;
-            let x=matches!(action,Action::X{..});
-            let mut cmd=manager::command(&home,&node,&node.bin,if x {"npm"}else{"node"})?;
-            if x {cmd.args(["exec","--yes","--"]);}
+        Action::Run { script: None, .. } => {
+            for name in find()?.script_names() {
+                println!("{}", name.escape_default());
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Action::Node { args } | Action::X { args } => {
+            let usage = lease(&home, false)?;
+            let (spec, _) = shell::selection(&cwd, preferred)?;
+            let node = node::ensure(&home, &spec)?;
+            let x = matches!(action, Action::X { .. });
+            let mut cmd =
+                manager::command(&home, &node, &node.bin, if x { "npm" } else { "node" })?;
+            if x {
+                cmd.args(["exec", "--yes", "--"]);
+            }
             cmd.args(args);
-            return handoff(cmd,&[&usage]);
+            return handoff(cmd, &[&usage]);
         }
-        _=>(),
+        _ => (),
     }
-    let usage=lease(&home,matches!(action,Action::Gc{apply:true}))?;
-    let db=Registry::open(&home)?;
+    let usage = lease(&home, matches!(action, Action::Gc { apply: true }))?;
+    let db = Registry::open(&home)?;
     match &action {
         Action::Scan { path, depth, json } => {
             let found = db.discover(path, *depth)?;
-            if !json { println!("Found {found} project(s) under {}", path.display()); }
-            db.list(*json,None,false)?;
+            if !json {
+                println!("Found {found} project(s) under {}", path.display());
+            }
+            db.list(*json, None, false)?;
         }
         Action::Dashboard => {
             db.discover(&cwd, 4)?;
-            db.list(false,None,false)?;
+            db.list(false, None, false)?;
         }
-        Action::Worktrees{json}=>{
-            let checkout=discovery::checkout(&cwd).context("not in a Git worktree")?;
-            db.discover(&checkout.root,4)?;
-            db.list(*json,Some(&checkout.common),false)?;
+        Action::Worktrees { json } => {
+            let checkout = discovery::checkout(&cwd).context("not in a Git worktree")?;
+            db.discover(&checkout.root, 4)?;
+            db.list(*json, Some(&checkout.common), false)?;
         }
         Action::Gc { apply } => {
             discovery::abandoned(&db.inventory_roots()?)?;
@@ -428,16 +487,18 @@ fn run() -> Result<ExitCode> {
                 db.keep_runtime(node.bin.parent().context("missing runtime root")?)?;
             }
         }
-        Action::Tool{command:Tool::Install{package}}=>{
-            let (spec,_)=shell::selection(&cwd,preferred)?;
-            let node=node::ensure_managed(&home,&spec)?;
-            tools::install(&home,&node,package)?;
+        Action::Tool {
+            command: Tool::Install { package },
+        } => {
+            let (spec, _) = shell::selection(&cwd, preferred)?;
+            let node = node::ensure_managed(&home, &spec)?;
+            tools::install(&home, &node, package)?;
         }
-        Action::List{json,cached} => {
+        Action::List { json, cached } => {
             if !cached && db.inventory_roots()?.is_empty() {
                 db.discover(&cwd, 4)?;
             }
-            db.list(*json,None,*cached)?;
+            db.list(*json, None, *cached)?;
         }
         Action::Storage => db.storage()?,
         Action::Sleep { path, apply } => {
@@ -451,14 +512,31 @@ fn run() -> Result<ExitCode> {
             inactive,
             apply,
         } => db.clean(*unused || inactive.is_none(), *inactive, *apply)?,
-        Action::Info{json} => inspect(&db,&find()?,false,*json)?,
-        Action::Doctor{all:false,json:true}=>inspect(&db,&find()?,true,true)?,
-        Action::Doctor{all:true,json:true}=>{
-            let items:Vec<_>=db.inventory()?.into_iter().filter(|item|item.installed_node.is_some()).collect();
+        Action::Info { json } => inspect(&db, &find()?, false, *json)?,
+        Action::Doctor {
+            all: false,
+            json: true,
+        } => inspect(&db, &find()?, true, true)?,
+        Action::Doctor {
+            all: true,
+            json: true,
+        } => {
+            let items: Vec<_> = db
+                .inventory()?
+                .into_iter()
+                .filter(|item| item.installed_node.is_some())
+                .collect();
             json(&items)?;
-            if items.iter().any(|item|!matches!(item.status.as_str(),"active"|"ready (pnp)"|"ready (empty)")){return Ok(ExitCode::FAILURE);}
+            if items.iter().any(|item| {
+                !matches!(
+                    item.status.as_str(),
+                    "active" | "ready (pnp)" | "ready (empty)"
+                )
+            }) {
+                return Ok(ExitCode::FAILURE);
+            }
         }
-        Action::Doctor { all,.. } | Action::Outdated { all } => {
+        Action::Doctor { all, .. } | Action::Outdated { all } => {
             let roots = if *all { db.roots()? } else { vec![cwd] };
             let mut failed = false;
             for root in roots {
@@ -467,10 +545,10 @@ fn run() -> Result<ExitCode> {
                         ensure!(p.root == root, "registered root is missing or moved");
                     }
                     if matches!(action, Action::Doctor { .. }) {
-                        inspect(&db, &p, true,false)?;
+                        inspect(&db, &p, true, false)?;
                     } else {
                         println!("{}", p.root.display());
-                        failed |= outdated(&home,&p)? != ExitCode::SUCCESS;
+                        failed |= outdated(&home, &p)? != ExitCode::SUCCESS;
                     }
                     Ok(())
                 });
@@ -483,8 +561,8 @@ fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
-        Action::Env{..}|Action::X{..}|Action::Node{..}=>unreachable!(),
-        _ => return execute(&home, db, &find()?, &action,&usage),
+        Action::Env { .. } | Action::X { .. } | Action::Node { .. } => unreachable!(),
+        _ => return execute(&home, db, &find()?, &action, &usage),
     }
     Ok(ExitCode::SUCCESS)
 }
