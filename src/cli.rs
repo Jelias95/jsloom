@@ -1,13 +1,13 @@
 use clap::{Parser, Subcommand};
 use std::{ffi::OsString, path::PathBuf};
 #[derive(Parser)]
-#[command(version, about)]
+#[command(name = "jsl", version, about)]
 pub struct Cli {
     /// Select a project directory.
     #[arg(short = 'C', long, global = true)]
     pub directory: Option<PathBuf>,
     /// Choose a manager for an unpinned project. Never overrides a lockfile.
-    #[arg(long, global = true, value_parser = ["npm", "pnpm", "yarn", "bun","nv"])]
+    #[arg(long, global = true, value_parser = ["npm", "pnpm", "yarn", "bun", "jsloom"])]
     pub manager: Option<String>,
     #[command(subcommand)]
     pub action: Option<Action>,
@@ -26,7 +26,7 @@ pub enum Action {
     },
     /// Browse local projects (the default in a terminal).
     Dashboard,
-    /// Print an optional POSIX shell activation: eval "$(nv env)".
+    /// Print an optional POSIX shell activation: eval "$(jsl env)".
     Env {
         #[arg(long)]
         off: bool,
@@ -138,7 +138,7 @@ pub enum Action {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
-    /// Install an isolated CLI into NV_HOME/bin.
+    /// Install an isolated CLI into JSLOOM_HOME/bin.
     Tool {
         #[command(subcommand)]
         command: Tool,

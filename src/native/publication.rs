@@ -101,7 +101,7 @@ impl Journal {
                 && self
                     .stage
                     .file_name()
-                    .is_some_and(|s| s.as_encoded_bytes().starts_with(b".nv-stage-"))
+                    .is_some_and(|s| s.as_encoded_bytes().starts_with(b".jsloom-stage-"))
                 && identity(root, true)?.as_ref() == Some(&self.root_id)
                 && identity(&self.stage, true)?.as_ref() == Some(&self.stage_id),
             "checkout or staging directory replaced; inspect {}",
@@ -136,7 +136,7 @@ impl Journal {
 
     fn cleanup(&self) {
         if let Err(e) = fs::remove_dir_all(&self.stage) {
-            eprintln!("nv: could not clean {}: {e}", self.stage.display());
+            eprintln!("jsl: could not clean {}: {e}", self.stage.display());
         }
     }
 }
@@ -178,7 +178,7 @@ mod tests {
 
     fn fixture(root: &Path, existing: bool) -> Result<TempDir> {
         let stage = tempfile::Builder::new()
-            .prefix(".nv-stage-")
+            .prefix(".jsloom-stage-")
             .tempdir_in(root)?;
         for name in [MANIFEST, LOCK] {
             fs::write(root.join(name), "original")?;

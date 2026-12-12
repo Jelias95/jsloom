@@ -10,7 +10,7 @@ from pathlib import Path
 
 from z3 import And, Bool, If, Int, Not, Or, Solver, sat, unsat
 
-NV = Path(os.environ.get("NV_BIN", "target/debug/nv")).resolve()
+JSL = Path(os.environ.get("JSLOOM_BIN", "target/debug/jsl")).resolve()
 
 
 def publication():
@@ -109,7 +109,7 @@ def peer_oracle(root):
         ">=2 <4": And(host >= 2, host < 4),
         "1 || 3": Or(host == 1, host == 3),
     }
-    env = dict(os.environ, NV_HOME=str(root / "home"))
+    env = dict(os.environ, JSLOOM_HOME=str(root / "home"))
     checked = 0
     for left, right, major, optional, private in itertools.product(
         ranges, ranges, range(4), (False, True), (False, True)
@@ -144,7 +144,7 @@ def peer_oracle(root):
             json.dumps({"lockfileVersion": 3, "packages": packages})
         )
         result = subprocess.run(
-            [NV, "migrate", "--dry-run", "--json"],
+            [JSL, "migrate", "--dry-run", "--json"],
             env=env,
             cwd=root,
             capture_output=True,

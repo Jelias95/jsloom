@@ -1,13 +1,13 @@
 [package]
-name = "nv"
-version = "1.1.0"
+name = "jsloom"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
-description = "Run JavaScript projects with managed Node runtimes and their own package managers"
+description = "JSLoom: run JavaScript projects with their own Node version and package manager"
 
 [[bin]]
-name = "nv"
+name = "jsl"
 path = "src/main.rs"
 
 [dependencies]

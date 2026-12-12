@@ -86,7 +86,7 @@ pub fn sync(
     };
     ensure!(
         !locked || !resolve,
-        "nv.lock is stale; run nv sync without --locked to update"
+        "jsloom.lock is stale; run jsl sync without --locked to update"
     );
     if resolve {
         graph::validate(previous, &lock.packages)?;
@@ -116,7 +116,7 @@ pub fn sync(
                 if entry != *locked_entry {
                     ensure!(
                         !locked,
-                        "local manifest changed for {name}; run nv sync without --locked"
+                        "local manifest changed for {name}; run jsl sync without --locked"
                     );
                     ensure!(
                         locked_entry["link"] == true
@@ -139,12 +139,12 @@ pub fn sync(
     };
     verify_tree()?;
     eprintln!(
-        "nv: syncing {} with nv ({} packages)",
+        "jsl: syncing {} with JSLoom ({} packages)",
         root.display(),
         active.len()
     );
     let temp = tempfile::Builder::new()
-        .prefix(".nv-stage-")
+        .prefix(".jsloom-stage-")
         .tempdir_in(root)?;
     let stage = temp.path();
     let mut builds = store::materialize(

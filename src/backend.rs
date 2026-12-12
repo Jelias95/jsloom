@@ -40,7 +40,7 @@ impl Backend {
 
     fn id(&self) -> &str {
         match self {
-            Self::Native => "nv@1",
+            Self::Native => "jsloom@1",
             Self::Compatibility(pm) => &pm.id,
         }
     }
@@ -95,7 +95,7 @@ pub fn execute(
             guard.exclusive(root)?;
             native::recover(root, &db, &journal)?;
             eprintln!(
-                "nv: restored interrupted native install in {}",
+                "jsl: restored interrupted native install in {}",
                 root.display()
             );
         }
@@ -115,7 +115,7 @@ pub fn execute(
     {
         ensure!(
             project.manager == native::NAME || !(*locked || *offline || *hardlink),
-            "sync flags require nv.lock; use nv migrate --dry-run first"
+            "sync flags require jsloom.lock; use jsl migrate --dry-run first"
         );
     }
     let allow_install = !matches!(
@@ -130,7 +130,7 @@ pub fn execute(
     if !warm {
         ensure!(
             allow_install || matches!(action, Action::Sync { .. }),
-            "dependencies not current in {}; run nv sync",
+            "dependencies not current in {}; run jsl sync",
             root.display()
         );
         guard.exclusive(root)?;

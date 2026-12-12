@@ -24,8 +24,8 @@ use std::{
     process::Command,
 };
 
-pub const NAME: &str = "nv";
-pub const LOCK: &str = "nv.lock";
+pub const NAME: &str = "jsloom";
+pub const LOCK: &str = "jsloom.lock";
 const MANIFEST: &str = "package.json";
 type Packages = BTreeMap<String, Value>;
 
@@ -135,8 +135,8 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn read_lock(root: &Path) -> Result<Lock> {
-    let lock: Lock = serde_json::from_slice(&read(root, LOCK)?).context("invalid nv.lock")?;
-    ensure!(lock.format == 1, "unsupported nv.lock format");
+    let lock: Lock = serde_json::from_slice(&read(root, LOCK)?).context("invalid jsloom.lock")?;
+    ensure!(lock.format == 1, "unsupported jsloom.lock format");
     Ok(lock)
 }
 
@@ -164,7 +164,7 @@ pub fn init(root: &Path, data: &Value) -> Result<()> {
         fs::remove_file(path)?;
         return Err(error);
     }
-    println!("Initialized {} (nv)", root.display());
+    println!("Initialized {} (JSLoom)", root.display());
     Ok(())
 }
 
@@ -196,7 +196,7 @@ pub fn run(
         } else {
             cmd.arg(format!("{body} \"$@\""));
         }
-        cmd.arg("nv").args(args);
+        cmd.arg("jsl").args(args);
         return Ok(cmd);
     }
     let mut line = String::new();
@@ -210,7 +210,7 @@ pub fn run(
         let quote = |s: &str| s.replace('\'', "'\\''");
         write!(
             line,
-            "npm_lifecycle_event='{}' npm_lifecycle_script='{}' /bin/sh -c '{}{}' nv",
+            "npm_lifecycle_event='{}' npm_lifecycle_script='{}' /bin/sh -c '{}{}' jsl",
             quote(event),
             quote(text),
             quote(text),
@@ -224,6 +224,6 @@ pub fn run(
             line.push_str(" \"$@\"");
         }
     }
-    cmd.args(["-c", &line, "nv"]).args(args);
+    cmd.args(["-c", &line, "jsl"]).args(args);
     Ok(cmd)
 }

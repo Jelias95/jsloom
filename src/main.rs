@@ -67,7 +67,7 @@ fn inspect(db: &Registry, project: &Project, doctor: bool, machine: bool) -> Res
             "installed_node":previous.map(|p|p.0), "installed_manager":previous.map(|p|p.1),
             "checkout":discovery::checkout(&project.root)
         }))?;
-        ensure!(!doctor || state == "ready", "{state}; run nv sync");
+        ensure!(!doctor || state == "ready", "{state}; run jsl sync");
         return Ok(());
     }
     println!(
@@ -79,7 +79,7 @@ fn inspect(db: &Registry, project: &Project, doctor: bool, machine: bool) -> Res
     if let Some((node, pm)) = previous {
         println!("  last sync: node@{node} {pm}");
     }
-    ensure!(!doctor || state == "ready", "{state}; run nv sync");
+    ensure!(!doctor || state == "ready", "{state}; run jsl sync");
     Ok(())
 }
 
@@ -141,29 +141,23 @@ fn init(home: &Path, cwd: &Path, preferred: Option<&str>) -> Result<()> {
 }
 
 fn home() -> Result<PathBuf> {
-    let home = if let Some(path) = env::var_os("NV_HOME") {
+    let home = if let Some(path) = env::var_os("JSLOOM_HOME") {
         PathBuf::from(path)
     } else {
-        let user = PathBuf::from(env::var_os("HOME").context("set HOME or NV_HOME")?);
-        // Do not populate NVIDIA's ~/.nv unless it's already a v0.1 registry.
-        let previous = user.join(".nv");
-        if previous.join("registry.db").is_file() {
-            previous
-        } else {
-            env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| user.join(".local/share"))
-                .join("nv")
-        }
+        let user = PathBuf::from(env::var_os("HOME").context("set HOME or JSLOOM_HOME")?);
+        env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| user.join(".local/share"))
+            .join("jsloom")
     };
-    ensure!(home.is_absolute(), "NV_HOME must be absolute");
+    ensure!(home.is_absolute(), "JSLOOM_HOME must be absolute");
     fs::create_dir_all(&home)?;
     Ok(fs::canonicalize(home)?)
 }
 
 // GC uses directory mtime for the grace period. Refresh it at most daily,
-// including for shell-only projects that have never run `nv sync`.
+// including for shell-only projects that have never run `jsl sync`.
 fn used_runtime(dir: &Path) {
     if let Ok(meta) = dir.symlink_metadata()
         && meta.is_dir()
@@ -410,7 +404,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(status) => status,
         Err(err) => {
-            eprintln!("nv: {err:#}");
+            eprintln!("jsl: {err:#}");
             ExitCode::FAILURE
         }
     }

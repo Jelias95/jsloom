@@ -631,7 +631,7 @@ fn render_full(out: &mut impl io::Write, app: &mut App, w: usize, h: usize) -> i
     } else {
         "cached".into()
     };
-    let title = format!(" nv · {cwd}");
+    let title = format!(" JSLoom · {cwd}");
     let room = w.saturating_sub(width(&state) + 1);
     queue!(
         out,
@@ -701,7 +701,7 @@ fn render_full(out: &mut impl io::Write, app: &mut App, w: usize, h: usize) -> i
             (
                 "No projects found here yet.",
                 format!(
-                    "Run nv in a directory of checkouts, or nv scan <dir> (depth {SCAN_DEPTH} from {cwd})."
+                    "Run jsl in a directory of checkouts, or jsl scan <dir> (depth {SCAN_DEPTH} from {cwd})."
                 ),
             )
         } else {

@@ -1,171 +1,246 @@
-# nv
+<p align="center"><img src="assets/jsloom.svg" width="96" height="96" alt="Interwoven J, S and L"></p>
 
-Run an existing JavaScript project with its own Node version and package manager. One Rust executable; no shell hooks, daemon, global Node installation or new project file required.
+# JSLoom
+
+**Run JavaScript projects with the Node version and package manager each checkout expects.** `jsl` reads your existing pins and lockfiles, finds or installs the tools, and runs the package script. No shell hook, daemon, global Node install or new project file is required.
 
 ```sh
-cd ~/repos
-nv                       # read-only browser of projects in this directory and your inventory
-cd path/to/trusted-checkout
-nv info                  # inspect selection; no downloads
-nv run                   # list this package's scripts without installing anything
-nv run dev               # provision Node + manager, sync if needed, run package script
-nv run test -- --help    # pass flags through to the script
-nv exec tsc --noEmit     # use the project's installed CLI, not a global or npm exec
+jsl info       # Which project, Node and manager did it find?
+jsl run        # Which scripts can I run?
+jsl run dev    # Prepare this checkout if needed, then run its dev script
 ```
 
-Existing projects stay in **compatibility mode**: no nv manifest, extra lockfile or migration. An optional **native backend** uses `package.json` and `nv.lock` instead of delegating installs. **Run commands only in trusted projects.** Installation and scripts can execute code, use registry credentials and change files. Discovery never installs packages. nv doesn't sandbox commands or change your shell unless you opt in.
+[Install](#install) · [First run](#first-run) · [Worktrees and agents](#worktrees-and-agents) · [Native mode](#native-mode) · [Storage](#storage) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
 ## Install
 
-Linux/WSL2 with glibc, `curl`, `tar`, gzip and CA certificates. The release binary is for x86-64, built on Ubuntu 24.04. Linux arm64 is supported in source but untested.
+The release binary targets **Linux x86-64 and WSL2** with glibc. It is built on Ubuntu 24.04. Install `curl`, `tar`, gzip and CA certificates. On WSL, keep checkouts and caches on the Linux filesystem.
+
+First check `type -a jsl`: an unrelated linter uses the same command. The installer below writes `~/.local/bin/jsl`. Use [GitHub CLI](https://cli.github.com/) signed in to an account with repository access, **not** `npm install jsl`.
 
 ```sh
-gh release download v1.1.0 -R Jelias95/nv -p nv-linux-x86_64
-install -Dm755 nv-linux-x86_64 ~/.local/bin/nv
-nv --version
+(
+  set -e
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  cd "$tmp"
+  gh release download v2.0.0 -R Jelias95/jsloom -p jsl-linux-x86_64 -p SHA256SUMS
+  sha256sum -c SHA256SUMS
+  install -Dm755 jsl-linux-x86_64 "$HOME/.local/bin/jsl"
+)
+export PATH="$HOME/.local/bin:$PATH"
+jsl --version
 ```
 
-Alternatively, with Rust 1.89+ and a C compiler for bundled SQLite, run `cargo install --locked --path .`. Keep the installation directory on PATH. On WSL, keep your repositories and caches on the Linux filesystem.
+Expect `jsl 2.0.0`.
 
-## Native mode (opt-in)
+**From source:** in this repository, run `cargo install --locked --path .` with Rust 1.89+ and a C compiler for bundled SQLite. Put Cargo's bin directory on `PATH`. Linux arm64 is untested.
+
+## First run
+
+Start in a directory containing `package.json` or one of its subdirectories. In an unfamiliar checkout, inspect first:
 
 ```sh
-mkdir demo && cd demo
-nv init --native
-nv add is-odd
-nv add -D typescript@5.9.3
-nv exec tsc --version
-nv node -p 'require("is-odd")(3)'
+jsl info --json
+jsl run
 ```
 
-`nv.lock` selects native mode. Native `add`, `remove`, `sync`, `run` and `exec` don't invoke a package manager. The resolver prefers matching locked versions and selects stable public npm releases for new ranges. A bare add saves a caret range. `nv run` uses `/bin/sh` with local binaries on PATH and runs `pre` and `post` scripts around the named script. `nv x` and `nv tool` still use npm.
+These commands don't install dependencies or execute project code. Check `root`, `package`, `node`, `manager` and `scripts`. In a workspace, JSLoom prepares the root but runs the script in the selected member.
 
-### Try migration in a clean worktree
+In a **trusted** project, use a listed script:
 
 ```sh
-nv migrate --dry-run --json     # local graph checks only; no downloads or checkout writes
-nv migrate --dry-run --verify   # also fetch and check active archives outside the checkout
-nv migrate --verify             # check archives before creating nv.lock
-nv sync                         # verify archives and install the selected graph
-nv run --no-sync test
-nv migrate --rollback --dry-run
-nv migrate --rollback           # remove only the unmodified imported lock
-nv sync                         # prepare the original manager's installation
+jsl run test                  # Sync if needed, then run test
+jsl run test -- --help        # Forward arguments to the script
+jsl exec tsc --noEmit         # Run an installed project binary
+jsl node -p process.execPath  # Show the selected Node; no dependency sync
+jsl doctor                    # Check the recorded install against current inputs
 ```
 
-Preview validates versions, edges, platform constraints, registry locations and integrity metadata. With `--verify` it also populates the cache, extracts active packages in a temporary directory and checks bin links, hooks and dependencies without running project code. If `move_node_modules` is true, move the unmanaged tree aside before native sync; nv will not replace it. A new worktree avoids that step.
+The first run can download tools and packages. Later runs check the installation and hash the manifests, lockfiles, selected configuration and tool versions. `jsl sync` forces a fresh install attempt. **Installs and scripts can execute code, use credentials and change files.** JSLoom is not a sandbox.
 
-Rollback checks the original lock digest and reconstructed graph. It refuses to discard a changed graph, restore a different source lock, or undo native dependency edits. Use version control to retain both inputs before making changes. `nv export --manager pnpm --output-dir ../target` creates a lockfile in an existing directory. Export supports npm, pnpm and Yarn Classic, never overwrites a file and never switches backends. Omit `--output-dir` to use the project root. Preview with `--dry-run`.
+### Which mode should I use?
 
-Supported import formats: npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, Yarn Classic v1 registry locks with strong integrity hashes, and flat text Bun v1/v2 including `optionalPeers`. Use compatibility mode for modern Yarn, binary Bun locks, workspace graphs, private registries, custom manager configuration, patches, Git dependencies, local tarballs, `prepare` and implicit `binding.gyp` builds.
+| | Existing package manager | JSLoom native |
+|---|---|---|
+| Choose it for | Existing repositories, workspaces, private registries, custom manager features | Standalone projects using supported public npm packages and local libraries |
+| Selection | Existing npm, pnpm, Yarn or Bun configuration | A `jsloom.lock` at the project root |
+| Installation | Delegated to the project's manager | JSLoom resolves, verifies and stages dependencies |
+| Install scripts | Manager policy | Blocked until explicitly approved |
+| New files in an existing repo | No JSLoom configuration or lockfile | `jsloom.lock`; migration keeps the original lock |
 
-### Local libraries and install scripts
+There is **no automatic migration**. `jsl init` in an empty directory defaults to pnpm. Use `jsl --manager npm init` for npm or `jsl init --native` for [native mode](#native-mode).
+
+### Everyday commands
+
+| Task | Command |
+|---|---|
+| Browse projects, branches and installed tools | `jsl` or `jsl dashboard` |
+| Work in a different directory | `jsl -C packages/ui run build` |
+| Add a runtime or development dependency | `jsl add zod` · `jsl add -D typescript` |
+| Remove a dependency | `jsl remove zod` |
+| Check for updates | `jsl outdated` · `jsl outdated --all` |
+| Install a managed runtime or manager | `jsl install node@22` · `jsl install pnpm@10` |
+| Write an exact Node pin | `jsl pin node@22` writes `.node-version` |
+| Run a standalone package through npm, possibly downloading it | `jsl x prettier@3 --version` |
+| Install a persistent CLI in an isolated npm prefix | `jsl tool install prettier@3` |
+| Inspect command-specific flags | `jsl sync --help` |
+
+`exec` searches project `.bin` directories up to the workspace root or uses modern Yarn's binary-only runner. Unlike `x`, it won't request a standalone package. Tool launchers live in `$JSLOOM_HOME/bin`; installing a tool with the same executable name replaces that launcher.
+
+## Worktrees and agents
+
+Use `-C` to target a checkout explicitly. Use `--json` rather than parsing the dashboard. The following example assumes a sibling worktree named `feature` with a `test` script:
 
 ```sh
-nv add ../shared                 # read the package name, save a relative file: spec
-nv add -D tools@file:./tools     # explicitly named directory
-nv migrate --dry-run --verify --json  # existing project: inspect requires_build
-nv sync --locked --allow-build esbuild@0.25.11
+jsl -C ../feature info --json
+jsl -C ../feature worktrees --json
+jsl -C ../feature doctor --json && jsl -C ../feature run --no-sync test
 ```
 
-Direct `file:` directories are live links. Changes to source files are visible immediately; changes to the linked manifest require `nv sync` without `--locked`. Prepare each linked library's own dependencies and build outputs in that library. nv never installs through the link or runs the linked project's hooks. Use relative paths without symlink redirects. npm link records and `npm:package@range` aliases export to npm only; keep the same relative directory layout.
+**Agent decision path**
 
-Native installs block `preinstall`, `install` and `postinstall` unless explicitly approved for that invocation. Repeat `--allow-build` on `sync`, `add` or `remove` for each trusted **real** `name@version`, or `root` for project scripts. `migrate --verify` reads actual archives without executing hooks; without verification the list is based on lock metadata. Approvals aren't saved. Automatic launches that need a rebuild stop and report the required flags. Neither `--offline` nor `--hardlink` allows running install scripts.
+1. Inspect `info --json`. Confirm `root`, `package`, `checkout.branch` and `scripts`. A detached HEAD has a null branch. Outside Git, `checkout` can be null.
+2. If `doctor --json` exits zero with `status: "ready"`, **skip sync** and go to step 4. For `not synced`, `missing dependencies` or `inputs changed`, continue to step 3. For `interrupted`, see [recovery](#troubleshooting). Stop on unexpected errors or missing JSON.
+3. Only sync if authorized to install. With `manager: "jsloom"`, use `jsl sync --locked` and stop if it requests new build permissions or a lock update. Other managers use `jsl sync`: check permission to run lifecycle scripts and potentially rewrite lockfiles first. If in doubt, report the status and stop. Rerun `doctor` before continuing.
+4. Use `run --no-sync` or `exec --no-sync` for the actual task. They refuse provisioning or a stale install. They **do not** prevent the launched code from writing files or accessing the network. The launched program's exit status is returned.
 
-**Hooks run as your user, without a sandbox.** Dependency hooks run dependency-first in the staging tree. Root hooks run after the file exchanges and before registry commit. Failures roll back managed exchanges, not arbitrary changes that scripts make in the checkout, linked libraries or elsewhere.
+`jsl worktrees --json` lists projects from the same Git repository, including linked worktrees outside the current directory. It doesn't list empty checkouts. `jsl scan ~/repos --depth 6 --json` discovers projects across repositories. Both return arrays. `jsl list --cached --json` is inventory only, not proof of readiness. Use `jsl doctor --all --json` for recorded installations.
 
-Native resolution intersects peer ranges, reuses compatible locked versions, otherwise chooses the highest common stable host. Required peers can be added to the graph without rewriting your direct dependencies. Optional peers constrain an installed host but do not create one. Private child packages cannot supply a peer. Conflicts, incompatible nested contexts or a nonconverging graph stop installation; this is not full npm backtracking.
+Concurrent launches serialize preparation, then run together. Dependency edits, installs and sleep need exclusive access. Use separate worktrees for agents writing to the same build outputs. Programs started outside JSLoom or closing inherited lock descriptors aren't protected.
 
-`nv sync --locked` refuses native dependency drift. `nv sync --offline` also refuses to download Node or packages. Both require `nv.lock`. nv checks `$NV_HOME/store` and then its npm content cache, verifying SHA-512/SHA-256 before use. Cache hits avoid a second download and store copy. GC can evict npm cache entries but does not prune the native store. For graphs of eight or more active packages, up to eight workers stage archives concurrently. On filesystems supporting reflinks, nv clones verified expanded files copy-on-write. Elsewhere (including typical WSL ext4) it extracts isolated writable copies. `nv storage` counts hardlinks once but cannot account for shared reflink extents.
+## Tool selection
 
-`nv sync --hardlink` explicitly shares read-only files across trusted checkouts on one filesystem. **Changing permissions and then writing to these files can damage every linked checkout.** Do not use it with tools that modify dependencies. A plain `nv sync --offline` returns to isolated files. Expanded files are checked against their saved digests before reuse.
+**Node**, in priority order: `devEngines.runtime` or `engines.runtime` for Node, `.node-version`, `.nvmrc`, `volta.node`, ancestor version files up to the Git boundary, `engines.node`, then `lts/*`. An exact pin is the reproducible choice.
 
-### Recovering an interrupted native install
+JSLoom prefers a matching managed Node, then a compatible official distribution under fnm, nvm, `/usr/local` or `/usr`. It checks release headers and bundled npm rather than executing `PATH` shims. Borrowed installs aren't copied or collected. Set `JSLOOM_MANAGED_ONLY=1` to opt out. Missing Node distributions are downloaded and verified against the official SHA-256 manifest over HTTPS.
 
-`nv doctor` reports `interrupted` if publication stopped between file exchanges and registry commit. Use the same `NV_HOME` and run `nv sync` (or `nv sync --offline` if already cached). nv restores the uncommitted exchanges in reverse order, then syncs the original inputs. A killed `add` or `remove` may need to be issued again. Until recovery, nv refuses project launches, edits, migration and sleep.
+**Manager:** `jsloom.lock` selects native mode. Otherwise JSLoom reads `packageManager` and the manager lockfile. Conflicting signals stop the command. `--manager` is for unpinned projects. Without a signal, existing projects use bundled npm. Unpinned pnpm uses 10, Bun uses 1, and Yarn uses 1 or 4 based on configuration. Manager pins must be numeric, not URLs. Deno is install-only.
 
-Keep the `.nv-stage-*` directory and registry intact. Recovery checks checkout and directory identities and the contents of the exchanged manifest and lock. If they diverge, nv stops before restoring anything. Preserve both copies before reconciling edits. Files *inside* `node_modules` are disposable, not individually protected. The journal covers process interruption during publication, not power loss, external writers, or compatibility-manager installs. A kill during extraction or after commit can leave an unreferenced staging directory.
+**Lockfile writes:** a fresh locked npm checkout uses `npm ci`. An existing npm install uses `npm install`, which can update its lockfile. Other locked managers use frozen or immutable mode. `--locked` is a native flag, not a way to change npm's behavior.
 
-## Discovery and dashboard
-
-Run `nv` or `nv dashboard` in your projects directory. It draws the cached inventory first, then discovers projects and checks their state in the background. Piping prints a live table instead. `nv scan ~/code --depth 6` prints only the results of that scan and remembers them for `nv list`. Discovery skips symlinked directories, dependency trees, common build outputs and hidden directories except `.worktrees`. Validated Git worktrees are also searched, including those outside the starting directory or in hidden directories. The default depth is four.
-
-Use **j/k** or arrows to move, **/** to filter by path, branch, status or version, **s** to sort, and **w**, **b** or **v** to narrow to the selected repository, branch or Node selection. **Enter** finishes a filter or measures the selected `node_modules`. **Esc** clears filters, **r** rescans, **c** exits and prints a quoted `cd` command, **q** quits. A malformed project appears as `invalid` with an explanation. Existing installs remain `unmanaged` until nv synchronizes them. Scanning never authorizes deletion or adds projects to `nv outdated --all`.
-
-## Worktrees and automation
+### Optional shell activation
 
 ```sh
-nv worktrees --json                      # this Git repository, from any checkout
-nv -C ../feature/packages/ui info --json # root, package, pins, scripts, status, checkout
-nv -C ../feature run test                # provision and sync on demand
-nv -C ../feature exec --no-sync tsc -v   # fail instead of provisioning or syncing
-nv -C ../feature run --no-sync build
-nv doctor --all --json                   # nonzero if a managed environment needs attention
-nv list --cached --json                  # registry only; not a readiness check
+eval "$(jsl env)"        # Enable for this Bash or Zsh session
+node -v                  # Follows project selection at invocation time
+eval "$(jsl env --off)"  # Remove JSLoom's shims from PATH
 ```
 
-`scan`, `worktrees` and `list` emit arrays with `--json`. Live rows include `checkout` (root, common Git directory, branch or null for detached HEAD, and `linked`) when known. `worktrees --depth N` lists **projects**, not empty checkouts. Cached rows have status `cached`, no live checkout data and the last installed versions where available. Last-use timestamps are Unix seconds or null; updates are coalesced for five minutes, with a matching grace period on positive inactivity thresholds.
+Activation adds shims for `node`, `npm`, `npx`, `pnpm`, `yarn` and `bun`. Changing directories doesn't execute code. Invoking a shim can install a tool but doesn't automatically sync dependencies. Keep one `PATH` manager in charge: avoid competing fnm/nvm auto-switch hooks. JSLoom never edits your shell profile.
 
-Concurrent `run` and `exec` launches in a shared checkout serialize preparation, then run together. An install, edit or sleep needs exclusive access and fails if scripts are active. Use separate worktrees for tasks that write to the same build outputs. nv replaces itself with the launched program, passing its locks through execution. External commands and programs that close inherited file descriptors are not protected. `--no-sync` requires installed tools and an up-to-date nv stamp; it doesn't prevent a script or manager from accessing the network. `exec` searches local `.bin` directories up to the workspace root, or delegates to Yarn's binary-only runner for modern PnP. Unlike `nv x`, it never requests a standalone package.
+## Native mode
 
-## Optional shell activation
+Try a new project without a separate package manager:
 
 ```sh
-eval "$(nv env)"          # current Bash or Zsh session
-cd ~/code/app
-node -v                   # follows existing pins, even in a subdirectory
-eval "$(nv env --off)"    # remove nv's shims from PATH
+mkdir loom-demo && cd loom-demo
+jsl init --native
+jsl add is-odd
+jsl node -p 'require("is-odd")(3)'   # true
+jsl sync --offline
 ```
 
-Activation puts six symlinks under nv's data directory on PATH: `node`, `npm`, `npx`, `pnpm`, `yarn`, and `bun`. Selection happens at invocation, including for `#!/usr/bin/env node`; changing directories never executes project code. The first invocation may download a runtime or manager, but doesn't automatically sync dependencies. Only the selected manager uses its project pin. Keep one PATH manager in charge: if you enable nv in your shell profile, avoid a competing fnm/nvm auto-switch hook. nv never edits that profile.
+Commit `package.json` and `jsloom.lock`. A bare add saves a caret range. Resolution prefers compatible locked versions and otherwise chooses stable public npm releases. Required peers can be installed without making them direct dependencies. Optional peers constrain an existing host but don't create one. Conflicts or unsupported nested contexts stop installation rather than silently ignoring peer requirements.
 
-## Everyday use
+`jsl run` uses `/bin/sh`, exposes local binaries and runs the corresponding `pre` and `post` scripts. `jsl x` and `jsl tool` still use npm.
+
+### Migrate an existing project
+
+Start in a clean, disposable worktree. Keep the original manifest and lock in version control.
 
 ```sh
-nv init                       # create a private package.json, pin pnpm by default
-nv --manager npm init         # choose npm in a different, empty directory
-nv pin node@24                # resolve and write an exact .node-version
-nv install node@22            # prefetch without changing a project
-nv node -p process.execPath   # see the selected runtime without syncing
-nv sync                       # explicitly ask the manager to install
-nv add zod
-nv add -D typescript
-nv remove zod
-nv -C packages/ui run build   # sync at workspace root, run the member script
-nv outdated                   # native report; --all checks registered projects
-nv x prettier@3 --version     # npm exec --yes (may download and execute code)
-nv tool install prettier@3    # isolated npm prefix; launcher in $NV_HOME/bin
+jsl migrate --dry-run --json            # Local graph checks; no downloads
+jsl migrate --dry-run --verify --json   # Also inspect actual archives outside the checkout
 ```
 
-Add the nv data directory's `bin` subdirectory to PATH if you want installed tool commands available outside nv. Installing a tool that exposes the same command replaces the previous nv launcher. `nv install bun@1`, `nv install deno@2` and `nv install pnpm@12` provision executables and print their bin directories. Deno is install-only; project commands target package.json projects, not deno.json.
-
-## Selection and synchronization
-
-- Node selection: package.json `devEngines.runtime` or `engines.runtime` for Node, `.node-version`, `.nvmrc`, `volta.node`, then ancestor version files up to the Git boundary, `engines.node`, or `lts/*`. Use an exact pin for reproducible selection.
-- nv prefers a matching managed Node, then the highest compatible official distribution under fnm, nvm, `/usr/local` or `/usr`. This requires the release header and bundled npm layout. nv doesn't run PATH shims to identify Node, copy external installations or collect them. Set `NV_MANAGED_ONLY=1` to opt out. `nv install node@…` and isolated tool launchers always use managed Node. If needed, nv fetches the official Node index, verifies the archive against its SHA-256 manifest over HTTPS, and publishes the install atomically.
-- Manager: `packageManager` or an unambiguous npm, pnpm, Yarn or Bun lockfile. Multiple managers conflict rather than silently migrating a checkout. `--manager` selects an unpinned project. Without a signal existing projects use bundled npm. Unpinned pnpm uses 10, Bun uses 1, Yarn uses 1 or 4 based on the lock/config. Manager pins must be numeric; URL pins are not supported. Bootstrap uses npm with lifecycle scripts disabled. Project installs use the manager's own script policy.
-- `nv run` and `nv exec` hash manifests, lockfiles, selected configuration, runtime and manager versions. Common workspace patterns like `packages/*` visit member directories directly. Complex globs use conservative recursive discovery and can include extra nested packages. A missing or changed installation triggers synchronization. `nv sync` forces an install if you suspect partial damage.
-- A fresh locked npm checkout uses `npm ci`; an existing install uses `npm install` to avoid deleting the whole tree. This may update the lockfile. Other locked installs use frozen/immutable mode. Manager-specific constraints still apply: CI may reject creating a new Yarn lockfile, and modern Yarn has no native `outdated`. For tools incompatible with Yarn PnP, set `nodeLinker: node-modules` in the project's `.yarnrc.yml` if the team agrees.
-
-## Local inventory and cleanup
+Review `from`, `active_packages`, `requires_build` and `move_node_modules`. Verification can populate the cache but never runs hooks. Without `--verify`, script detection relies on lock metadata. If `move_node_modules` is true, use a fresh worktree or move the unmanaged tree aside yourself. JSLoom won't replace it.
 
 ```sh
-nv list                       # inventory; scans current directory if empty
-nv doctor --all               # compare recorded installs and inputs
-nv storage                    # disk blocks, deduplicated by device + inode
-nv sleep ./old-app            # preview only
-nv sleep ./old-app --apply    # remove the registered root node_modules
-nv clean --inactive 90d       # preview by last use through nv
-nv clean --unused --apply     # forget missing roots; never deletes runtime caches
-nv gc                         # preview idle runtime/cache and missing checkout cleanup
-nv gc --apply                 # collect only eligible nv data, never Git worktree metadata
+jsl migrate --verify       # Create jsloom.lock; retain the source lock
+jsl sync --locked         # Install the imported graph
+jsl doctor
 ```
 
-**Check the preview before using `--apply`.** Sleep deletes everything under the registered root `node_modules`, including manual edits. It requires a matching directory identity, nv marker and a lockfile; it skips PnP installs. It leaves source, locks and nested workspace installs alone. The next `nv run` restores dependencies. Activity outside nv isn't tracked; stop external processes first. `clean --inactive` uses the same guards, and `--unused` only removes database entries.
+Import supports npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, Yarn Classic v1 registry locks with strong integrity hashes, and flat text Bun v1/v2. Keep modern Yarn, binary Bun locks, workspace graphs, private registries, patches, Git dependencies, local tarballs, `prepare` and implicit `binding.gyp` builds on their original manager.
 
-`nv gc` has a 30-day grace period. It checks nv-owned Node, Bun and Deno installs, npm content and npx caches, and the Bun cache when not needed. It protects project selections and last-synced runtimes, the default Node release, tool launchers and explicitly installed or pinned runtimes. It forgets missing roots and reports abandoned Git worktrees without pruning Git metadata, branches or live checkouts. `--apply` requires exclusive access; stop active nv commands first. A cold cache may require another download.
+### Approve install scripts
 
-Data lives in `$XDG_DATA_HOME/nv` (normally `~/.local/share/nv`), or the existing `~/.nv` when upgrading a v0.1 registry. Set `NV_HOME` to an absolute path to override. It contains `registry.db`, locks, runtimes, managers, tools, optional shell shims, npm and Bun caches. pnpm and Yarn keep their own store locations. `storage` measures nv's managed categories and inventoried root node_modules; it excludes external stores, symlinks and nested project installs outside those trees. Shared files count against the first tree visited. Reported tree allocation isn't guaranteed reclaimable space. pnpm and Bun can share package contents; nv does not turn npm installs into hardlinks.
+If a sync stops with `install scripts blocked`, review the listed code before approving it:
+
+```sh
+jsl sync --locked --allow-build esbuild@0.25.11
+```
+
+Use the **exact real package name and version** reported for your graph, not an alias. Repeat `--allow-build` for other trusted packages or use `--allow-build root` for project scripts. Approval applies only to this invocation of `sync`, `add` or `remove`. Hooks cannot run with `--offline` or `--hardlink`.
+
+Dependency `preinstall`, `install` and `postinstall` hooks run dependency-first in staging. Root hooks run after file exchanges and before registry commit. Hooks run as your user. Failure rolls back managed exchanges, **not** arbitrary changes to source files, linked libraries or external systems.
+
+### Link a local library
+
+```sh
+jsl add ../shared
+jsl add -D tools@file:./tools
+```
+
+Direct relative `file:` directories are live links. Source edits are visible immediately. A changed linked manifest requires `jsl sync` without `--locked`. Install the library's dependencies and build it in its own directory. JSLoom doesn't install through links or run linked-project hooks. Absolute paths, symlink redirects and links to ancestors are rejected.
+
+### Roll back or export
+
+```sh
+jsl migrate --rollback --dry-run
+jsl migrate --rollback
+jsl sync
+```
+
+Rollback removes only an unchanged imported lock after checking the original lock digest and reconstructed graph. It won't discard later dependency edits. To keep an edited graph, export a new lock into an existing directory:
+
+```sh
+jsl export --manager pnpm --output-dir ../target --dry-run
+jsl export --manager pnpm --output-dir ../target
+```
+
+Export writes a lockfile, not the manifest or dependencies. It never overwrites a file or switches the current backend. Supported targets are npm, pnpm and Yarn Classic. Local links and `npm:package@range` aliases require npm export. Preserve the relative layout for local libraries.
+
+## Storage
+
+By default, data lives in `$XDG_DATA_HOME/jsloom` or `~/.local/share/jsloom`. Override it with an absolute `JSLOOM_HOME`. Runtimes, managers, caches, registry and leases are shared by commands using that home. Each checkout has its own installed tree.
+
+Native installs verify SHA-512 or SHA-256 content from the native store or JSLoom's npm cache. Larger graphs use up to eight staging workers. Files are cloned copy-on-write where supported, otherwise extracted as isolated writable copies.
+
+| Command | Effect |
+|---|---|
+| `jsl sync --locked` | Refuse native dependency drift instead of updating the lock |
+| `jsl sync --offline` | Also require installed Node and cached packages |
+| `jsl sync --hardlink` | Explicitly share read-only files across trusted native checkouts on one filesystem |
+| `jsl storage` | Count allocated blocks, counting hardlinks once; reflink sharing isn't measurable here |
+| `jsl sleep ./old-app` | Preview removal of a managed root `node_modules` |
+| `jsl clean --inactive 90d` | Preview sleeping installs inactive through JSLoom |
+| `jsl clean --unused` | Preview forgetting missing projects |
+| `jsl gc` | Preview eligible runtime and cache cleanup and missing checkouts |
+
+**Hardlinks:** changing permissions and writing to a shared file can damage every linked checkout. Use ordinary `jsl sync` to return to isolated files.
+
+**Cleanup:** review the preview before adding `--apply`. Sleep removes everything inside the registered root `node_modules`, including manual edits. It requires a matching directory identity, marker and lockfile. It skips PnP and leaves nested workspace installs alone. The next normal run restores dependencies, subject to build approval. Activity outside JSLoom isn't tracked.
+
+GC has a 30-day grace period. It protects selected and explicitly kept runtimes, doesn't prune the native store or external manager stores, and never removes Git metadata or live worktrees. Collection requires exclusive access.
+
+### Dashboard keys
+
+`jsl` opens the inventory in a terminal; piping prints a live table. Use **j/k** or arrows to move, **/** to filter, **s** to sort, **w**, **b** or **v** to scope by repository, branch or Node selection, **Enter** to measure the selected tree, **Esc** to clear filters, **r** to rescan, **c** to print a quoted `cd` command and **q** to quit. Discovery doesn't adopt existing installations.
+
+## Troubleshooting
+
+| Symptom | Next step |
+|---|---|
+| Wrong version or manager | Check `jsl info --json` from the exact package. Resolve conflicting pins or lockfiles rather than forcing a manager. |
+| `not synced`, `inputs changed` or missing dependencies | Run `jsl sync` in a trusted checkout. For native locks, use `--locked` to reject drift. |
+| `project busy` | Wait for active scripts or use another worktree. Don't remove lease files. |
+| `interrupted` | Keep the same data home and `.jsloom-stage-*` directory. Run `jsl sync` to restore uncommitted exchanges, then retry any interrupted edit. |
+| Recovery detects a changed file | Preserve both copies and reconcile the edits. Never discard staging blindly. Recovery covers process interruption, not power loss or arbitrary external writes. |
+| `jsl` resolves to the wrong program | Check `type -a jsl` and use the installed binary's absolute path. |
+
+**Upgrading from nv 1.x:** the executable, environment variables, data directory and lockfile have changed. Finish pending installs in the old tool first. Disable old shell activation, use `JSLOOM_HOME` for the new home and rename the native `nv.lock` to `jsloom.lock` before running JSLoom. The lock format is unchanged. For a fresh registry, use a clean checkout or preserve the old `node_modules` elsewhere before syncing. Never rename `~/.nv` wholesale: it may belong to NVIDIA.
 
 ## Development
 
@@ -174,19 +249,18 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
-NV_BIN=target/release/nv python3 tests/agents.py
-NV_BIN=target/release/nv python3 -B tests/native.py
+export JSLOOM_BIN="$PWD/target/release/jsl"
+python3 -B tests/agents.py
+python3 -B tests/native.py
 python3 tests/model.py
-NV_BIN=target/release/nv uv run --no-project --with z3-solver==4.15.4.0 python tests/proofs.py
-python3 bench/launch.py --binary target/release/nv --projects 100 --runs 21
+uv run --no-project --with z3-solver==4.15.4.0 python tests/proofs.py
+python3 bench/launch.py --binary "$JSLOOM_BIN" --projects 100 --runs 21
 ```
 
-The integration suite uses Python 3, Git and a real Node distribution with npm. The benchmark times warm CLI launches in disposable directories, reporting medians and p95. Add `--baseline /path/to/older/nv` to interleave versions with direct Node and npm. Initial setup may download a runtime. These measurements include process startup and the probe, not cold installation time.
+Integration tests need Git, Python 3 and a real Node distribution with npm. The benchmark reports warm launch median and p95, not cold installation time. Add `--baseline /path/to/older/jsl` to interleave versions.
 
-`src/cli.rs` parses commands. `src/backend.rs` coordinates checkout leases, runtime selection, freshness checks and handoff. `src/manager.rs` owns compatibility operations. `src/native/` separates lock translation (`migrate`, `pnpm`, `yarn`), local directories (`local`), registry resolution (`resolve`), graph checks (`graph`), archive verification and extraction (`store`), lifecycle approval and ordering (`hooks`), staging (`install`) and journaled exchanges (`publication`).
+**Code map:** [commands](src/cli.rs) · [selection and freshness](src/project.rs) · [execution](src/backend.rs) · [compatibility](src/manager.rs) · [native installer](src/native/install.rs) · [hook policy](src/native/hooks.rs) · [publication and recovery](src/native/publication.rs) · [registry](src/registry.rs)
 
-`tests/model.py` exhaustively explores two launchers, one editor and GC, including non-atomic lock downgrade and early exit. Negative controls drop the gate or inherited leases and must find counterexamples. `tests/proofs.py` uses Z3 to check forward and reverse exchanges for arbitrary file counts, recovery after partial rollback, and joint commit of the install record and journal deletion. It compares the real migration CLI with an independent solver on 144 small peer graphs. Rust tests reopen the registry after every exchange and partial rollback, with and without a previous install. These checks assume atomic filesystem operations, SQLite transactions and kernel lock semantics; they don't prove the Rust implementation, fairness or power-loss recovery.
+The [lease model](tests/model.py) explores concurrent launches, edits and collection. [Z3 checks](tests/proofs.py) cover file exchange and recovery invariants and compare the CLI with an independent peer solver on 144 graphs. These checks assume atomic filesystem operations, SQLite transactions and kernel locks. They aren't a proof of the whole implementation.
 
-Regression sources: [npm ci](https://github.com/npm/cli/blob/latest/test/lib/commands/ci.js) (dry-run, out-of-sync installs, build hooks discovered after extraction), [pnpm lockfile import](https://github.com/pnpm/pnpm/blob/main/pnpm/crates/lockfile-import/src/npm/tests.rs) (nested scoped versions), [npm #10442](https://github.com/npm/cli/issues/10442) (removed optional dependencies), [npm #10043](https://github.com/npm/cli/issues/10043) (platform-specific packages), and [pnpm #18903](https://github.com/pnpm/pnpm/issues/18903) (alias/override ambiguity). Tests use independent local fixtures, not live upstream checkouts.
-
-For manual checks, set `NV_HOME` to an isolated absolute directory and use a disposable checkout. Check first run, warm run, `nv sleep --apply`, and restoration; confirm the lockfile and script exit status for the manager under test.
+Regression fixtures draw on [npm ci](https://github.com/npm/cli/blob/latest/test/lib/commands/ci.js), [pnpm lock import](https://github.com/pnpm/pnpm/blob/main/pnpm/crates/lockfile-import/src/npm/tests.rs), [removed optional dependencies](https://github.com/npm/cli/issues/10442), [platform packages](https://github.com/npm/cli/issues/10043) and [alias ambiguity](https://github.com/pnpm/pnpm/issues/18903).

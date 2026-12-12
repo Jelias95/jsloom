@@ -141,7 +141,7 @@ pub fn migrate(
         if rollback {
             "no migration to roll back"
         } else {
-            "nv.lock already exists"
+            "jsloom.lock already exists"
         }
     );
     let manifest = super::manifest(root)?;
@@ -213,7 +213,7 @@ pub fn migrate(
             if dry_run {
                 "no project changes"
             } else {
-                "run nv sync to prepare dependencies"
+                "run jsl sync to prepare dependencies"
             }
         );
         if verify_home.is_some() {
@@ -230,7 +230,7 @@ pub fn migrate(
         }
         if move_modules {
             println!(
-                "Move unmanaged node_modules aside before native sync; nv will not replace it."
+                "Move unmanaged node_modules aside before native sync; JSLoom will not replace it."
             );
         }
     }

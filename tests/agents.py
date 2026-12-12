@@ -1,4 +1,4 @@
-"""Real Linux integration checks: Python 3, Git, Node, npm, and a built nv."""
+"""Real Linux integration checks: Python 3, Git, Node, npm, and a built jsl."""
 
 import concurrent.futures
 import json
@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-NV = Path(os.environ.get("NV_BIN", "target/debug/nv")).resolve()
+JSL = Path(os.environ.get("JSLOOM_BIN", "target/debug/jsl")).resolve()
 REPO = Path(__file__).resolve().parents[1]
 
 
@@ -20,8 +20,8 @@ class ProjectCase(unittest.TestCase):
         self.base = Path(tmp.name)
         self.app = self.base / "test app"
         self.app.mkdir()
-        self.home = self.base / "nv"
-        self.env = dict(os.environ, NV_HOME=str(self.home), npm_config_offline="true")
+        self.home = self.base / "jsloom"
+        self.env = dict(os.environ, JSLOOM_HOME=str(self.home), npm_config_offline="true")
         self.version = sp.check_output(
             ["node", "-p", "process.versions.node"], text=True
         ).strip()
@@ -36,14 +36,14 @@ class ProjectCase(unittest.TestCase):
         for folder in ["bin", "lib", "include"]:
             (installation / folder).symlink_to(prefix / folder)
         self.env.update(
-            FNM_DIR=str(fnm), NV_MANAGED_ONLY="0", NVM_DIR=str(self.base / "nvm")
+            FNM_DIR=str(fnm), JSLOOM_MANAGED_ONLY="0", NVM_DIR=str(self.base / "nvm")
         )
         (self.app / ".node-version").write_text(self.version)
         self.manifest = self.app / "package.json"
 
-    def nv(self, *args, cwd=None, code=0):
+    def jsl(self, *args, cwd=None, code=0):
         result = sp.run(
-            [NV, *args],
+            [JSL, *args],
             check=False,
             cwd=cwd or self.app,
             env=self.env,
@@ -90,32 +90,32 @@ class AgentTests(ProjectCase):
 
     def test_concurrent_cold_start_and_stale_guard(self):
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            runs = list(pool.map(lambda _: self.nv("run", "ok"), range(6)))
+            runs = list(pool.map(lambda _: self.jsl("run", "ok"), range(6)))
         self.assertTrue(all("v" + self.version in r.stdout for r in runs))
-        self.assertEqual(sum("nv: syncing" in r.stderr for r in runs), 1)
+        self.assertEqual(sum("jsl: syncing" in r.stderr for r in runs), 1)
         self.assertFalse((self.home / "runtimes/node").exists())
-        self.nv("run", "--no-sync", "fail", code=19)
+        self.jsl("run", "--no-sync", "fail", code=19)
         self.manifest.write_text(self.manifest.read_text() + "\n")
-        self.nv("run", "--no-sync", "ok", code=1)
+        self.jsl("run", "--no-sync", "ok", code=1)
         self.assertEqual(
-            json.loads(self.nv("info", "--json").stdout)["status"], "inputs changed"
+            json.loads(self.jsl("info", "--json").stdout)["status"], "inputs changed"
         )
-        self.assertIn("v" + self.version, self.nv("run", "ok").stdout)
+        self.assertIn("v" + self.version, self.jsl("run", "ok").stdout)
 
     def test_no_sync_does_not_bootstrap_tools(self):
-        self.assertEqual(set(self.nv("run").stdout.splitlines()), {"ok", "fail"})
-        self.env["NV_MANAGED_ONLY"] = "1"
-        self.nv("run", "--no-sync", "ok", code=1)
+        self.assertEqual(set(self.jsl("run").stdout.splitlines()), {"ok", "fail"})
+        self.env["JSLOOM_MANAGED_ONLY"] = "1"
+        self.jsl("run", "--no-sync", "ok", code=1)
         self.assertFalse((self.home / "cache").exists())
-        self.env["NV_MANAGED_ONLY"] = "0"
+        self.env["JSLOOM_MANAGED_ONLY"] = "0"
         (self.app / "bun.lock").touch()
-        self.nv("run", "--no-sync", "ok", code=1)
+        self.jsl("run", "--no-sync", "ok", code=1)
         self.assertFalse((self.home / "runtimes").exists())
 
-    def test_exec_replaces_nv_and_excludes_mutation_not_readers(self):
-        self.nv("sync")
+    def test_exec_replaces_jsl_and_excludes_mutation_not_readers(self):
+        self.jsl("sync")
         with sp.Popen(
-            [NV, "exec", "demo"],
+            [JSL, "exec", "demo"],
             cwd=self.app,
             env=self.env,
             stdin=sp.PIPE,
@@ -129,16 +129,16 @@ class AgentTests(ProjectCase):
                         selector.select(timeout=15), "local CLI did not start"
                     )
                 self.assertEqual(child.stdout.readline().strip(), str(child.pid))
-                self.nv("run", "--no-sync", "ok")
-                self.nv("sleep", "--apply", code=1)
-                self.nv("gc", "--apply", code=1)
-                self.nv("sync", code=1)
+                self.jsl("run", "--no-sync", "ok")
+                self.jsl("sleep", "--apply", code=1)
+                self.jsl("gc", "--apply", code=1)
+                self.jsl("sync", code=1)
                 self.assertTrue((self.app / "node_modules" / ".bin" / "demo").exists())
             finally:
                 child.stdin.close()
                 if child.poll() is None:
                     child.terminate()
-        self.nv("sleep", "--apply")
+        self.jsl("sleep", "--apply")
         self.assertFalse((self.app / "node_modules").exists())
 
     def test_worktrees_outside_scan_share_metadata_not_state(self):
@@ -151,22 +151,22 @@ class AgentTests(ProjectCase):
         for path in (first, second):
             (path / "package.json").write_bytes(self.manifest.read_bytes())
             (path / ".node-version").write_text(self.version)
-        data = json.loads(self.nv("worktrees", "--json", cwd=second / "src").stdout)
+        data = json.loads(self.jsl("worktrees", "--json", cwd=second / "src").stdout)
         self.assertEqual({r["root"] for r in data}, {str(first), str(second)})
         self.assertEqual({r["checkout"]["linked"] for r in data}, {False, True})
         self.assertEqual(len({r["checkout"]["common"] for r in data}), 1)
-        scoped = json.loads(self.nv("scan", "--json").stdout)
+        scoped = json.loads(self.jsl("scan", "--json").stdout)
         self.assertEqual([entry["root"] for entry in scoped], [str(self.app)])
-        cached = json.loads(self.nv("list", "--cached", "--json").stdout)
+        cached = json.loads(self.jsl("list", "--cached", "--json").stdout)
         self.assertEqual(
             {entry["root"] for entry in cached},
             {str(self.app), str(first), str(second)},
         )
         self.assertFalse((self.home / "runtimes").exists())
-        self.nv("run", "ok", cwd=second)
+        self.jsl("run", "ok", cwd=second)
         self.assertFalse((first / "package-lock.json").exists())
         self.assertEqual(
-            json.loads(self.nv("info", "--json", cwd=first).stdout)["status"],
+            json.loads(self.jsl("info", "--json", cwd=first).stdout)["status"],
             "not synced",
         )
 

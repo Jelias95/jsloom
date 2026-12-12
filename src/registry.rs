@@ -47,7 +47,7 @@ impl Registry {
     pub fn open(home: &Path) -> Result<Self> {
         fs::create_dir_all(home).with_context(|| format!("creating nv home {}", home.display()))?;
         let home = fs::canonicalize(home)
-            .with_context(|| format!("resolving nv home {}", home.display()))?;
+            .with_context(|| format!("resolving JSLoom home {}", home.display()))?;
         let conn = Connection::open(home.join(DB_NAME))
             .with_context(|| format!("opening registry in {}", home.display()))?;
         conn.busy_timeout(Duration::from_secs(10))?;
@@ -105,7 +105,7 @@ impl Registry {
     pub fn require_idle(&self, root: &Path) -> Result<()> {
         if self.pending(root)?.is_some() {
             bail!(
-                "interrupted native install in {}; run nv sync to recover",
+                "interrupted native install in {}; run jsl sync to recover",
                 root.display()
             );
         }
@@ -139,7 +139,7 @@ impl Registry {
         // A filesystem may immediately reuse the inode of a deleted directory.
         // Require an in-tree marker too, so a replacement isn't ours to delete.
         if nm_meta.is_some() && !marked(&root) {
-            fs::File::create_new(root.join("node_modules/.nv-installed"))
+            fs::File::create_new(root.join("node_modules/.jsloom-installed"))
                 .context("marking managed node_modules")?;
         }
         let (nm_dev, nm_ino) = match &nm_meta {
@@ -347,7 +347,7 @@ impl Registry {
             let path = &item.root;
             if missing(path) {
                 item.status = "missing".into();
-                item.detail = "Checkout absent; nv gc can forget this entry".into();
+                item.detail = "Checkout absent; jsl gc can forget this entry".into();
             } else if fs::canonicalize(path).as_ref().ok() != Some(path)
                 || !path.join("package.json").is_file()
             {
@@ -373,7 +373,7 @@ impl Registry {
                         };
                         item.detail = match &entry {
                             _ if state == "interrupted" => {
-                                "Run nv sync to recover the interrupted install".into()
+                                "Run jsl sync to recover the interrupted install".into()
                             }
                             Some(e) => format!(
                                 "Last sync: node@{}  {}  ({})",
@@ -381,7 +381,7 @@ impl Registry {
                                 e.manager,
                                 civil_date(e.last_used)
                             ),
-                            None => "Not managed; run nv sync or nv run in this project".into(),
+                            None => "Not managed; run jsl sync or jsl run in this project".into(),
                         };
                         if item.checkout.as_ref().is_some_and(|c| c.linked) {
                             item.detail.push_str("  |  linked checkout");
@@ -671,7 +671,7 @@ fn has_lockfile(root: &Path) -> bool {
 }
 
 fn marked(root: &Path) -> bool {
-    fs::symlink_metadata(root.join("node_modules/.nv-installed"))
+    fs::symlink_metadata(root.join("node_modules/.jsloom-installed"))
         .is_ok_and(|m| m.is_file() && m.len() == 0)
 }
 

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="title">
+  <title id="title">JSLoom — interwoven J, S and L</title>
+  <rect x="1" y="1" width="126" height="126" rx="29" fill="#10192e" stroke="#394661" stroke-width="2"/>
+  <g fill="none" stroke-width="11" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#58e5cf" d="M46 17V91a15 15 0 0 1-30 0"/>
+    <path stroke="#afb1ff" d="M81 17V99q0 10 10 10h19"/>
+    <path stroke="#10192e" stroke-width="19" stroke-linecap="butt" d="M69 33h24M34 61h24M69 89h24"/>
+    <path stroke="#ffdb86" d="M110 33H31a14 14 0 0 0 0 28h66a14 14 0 0 1 0 28H63"/>
+    <path stroke="#10192e" stroke-width="19" stroke-linecap="butt" d="M46 22v22M81 50v22"/>
+    <path stroke="#58e5cf" stroke-linecap="butt" d="M46 20v26"/>
+    <path stroke="#afb1ff" stroke-linecap="butt" d="M81 48v26"/>
+  </g>
+</svg>

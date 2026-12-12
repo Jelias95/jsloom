@@ -91,7 +91,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// Resolve `<home>/parts...` only when every component is a real directory.
 /// The caller's `home` is already canonicalized.
 /// A symlinked `runtimes`, `cache` or similar would otherwise redirect
-/// deletion outside NV_HOME.
+/// deletion outside JSLOOM_HOME.
 fn safe_dir(home: &Path, parts: &[&str]) -> Option<PathBuf> {
     let mut path = home.to_path_buf();
     real_dir(&path)?;
@@ -153,7 +153,7 @@ fn modified_before(meta: &fs::Metadata, now: SystemTime) -> bool {
 }
 
 fn node_version(dir: &Path) -> Option<(String, Option<String>)> {
-    let marker = dir.join(".nv.json");
+    let marker = dir.join(".jsloom.json");
     let meta = fs::symlink_metadata(&marker).ok()?;
     if !meta.file_type().is_file() {
         return None;
@@ -277,7 +277,7 @@ fn provisioned_version(dir: &Path, name: &str) -> Option<String> {
     if fs::symlink_metadata(bin.join(name)).is_err() {
         return None;
     }
-    let marker = bin.join(".nv-version");
+    let marker = bin.join(".jsloom-version");
     let meta = fs::symlink_metadata(&marker).ok()?;
     if !meta.file_type().is_file() {
         return None;
@@ -525,7 +525,7 @@ mod tests {
         fs::write(dir.join("bin/node"), b"#!/bin/sh\n").unwrap();
         fs::write(dir.join("bin/npm"), b"#!/bin/sh\n").unwrap();
         fs::write(
-            dir.join(".nv.json"),
+            dir.join(".jsloom.json"),
             serde_json::json!({ "version": version, "lts": lts }).to_string(),
         )
         .unwrap();
@@ -571,7 +571,7 @@ mod tests {
         let outside = tempfile::tempdir()?;
         node_runtime(home.path(), "20.11.0", None);
         node_runtime(home.path(), "22.1.0", Some("Jod"));
-        // No nv metadata: foreign state, never collected.
+        // No JSLoom metadata: foreign state, never collected.
         let foreign = home.path().join("runtimes/node/21.0.0");
         fs::create_dir_all(foreign.join("bin"))?;
         fs::write(foreign.join("bin/node"), b"x")?;
@@ -658,7 +658,7 @@ mod tests {
             let bin = dir.join("node_modules/.bin");
             fs::create_dir_all(&bin).unwrap();
             fs::write(bin.join("bun"), b"x").unwrap();
-            fs::write(bin.join(".nv-version"), version).unwrap();
+            fs::write(bin.join(".jsloom-version"), version).unwrap();
             dir
         };
         let used = make("1", "1.4.5", 'a');

@@ -303,7 +303,7 @@ fn scan(home: &Path) -> Vec<Entry> {
         return Vec::new();
     };
     dir.flatten()
-        .filter_map(|entry| fs::read(entry.path().join(".nv.json")).ok())
+        .filter_map(|entry| fs::read(entry.path().join(".jsloom.json")).ok())
         .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter_map(|meta| {
             Some(Entry {
@@ -378,7 +378,7 @@ fn install(home: &Path, version: &Version, lts: Option<&str>) -> Result<Node> {
         .prefix(".node-")
         .tempdir_in(&runtimes)?;
     let tmp = staging.path();
-    eprintln!("nv: installing node v{value} ({target})");
+    eprintln!("jsl: installing node v{value} ({target})");
     let archive = tmp.join("archive.tar.gz");
     curl(&format!("{base}/{file}"), &archive)?;
     let shasums = tmp.join("SHASUMS256.txt");
@@ -406,7 +406,7 @@ fn install(home: &Path, version: &Version, lts: Option<&str>) -> Result<Node> {
         );
     }
     let meta = serde_json::json!({ "version": value, "lts": lts });
-    fs::write(unpacked.join(".nv.json"), serde_json::to_vec(&meta)?)?;
+    fs::write(unpacked.join(".jsloom.json"), serde_json::to_vec(&meta)?)?;
     let dest = runtime_dir(home, version);
     if dest.exists() && installed(home, version).is_none() {
         fs::remove_dir_all(&dest).with_context(|| format!("removing {}", dest.display()))?;
@@ -435,7 +435,7 @@ pub fn ensure_managed(home: &Path, spec: &str) -> Result<Node> {
 fn resolve(home: &Path, spec: &str, borrow: bool, allow_install: bool) -> Result<Node> {
     ensure!(
         home.is_absolute(),
-        "nv home must be an absolute path: {}",
+        "JSLoom home must be an absolute path: {}",
         home.display()
     );
     let parsed = parse_spec(spec)?;
@@ -448,7 +448,7 @@ fn resolve(home: &Path, spec: &str, borrow: bool, allow_install: bool) -> Result
     if borrow && let Some(node) = external::resolve(&parsed) {
         return Ok(node);
     }
-    ensure!(allow_install, "Node {spec} not installed; run nv sync");
+    ensure!(allow_install, "Node {spec} not installed; run jsl sync");
     let entries = index(home)?;
     let version = pick(&entries, &parsed, target)
         .with_context(|| format!("no stable Node release matches {spec:?}"))?;
@@ -495,7 +495,7 @@ mod tests {
         fs::write(bin.join("node"), "")?;
         fs::write(bin.join("npm"), "")?;
         fs::write(
-            dir.join(".nv.json"),
+            dir.join(".jsloom.json"),
             serde_json::json!({ "version": version, "lts": lts }).to_string(),
         )?;
         Ok(bin)

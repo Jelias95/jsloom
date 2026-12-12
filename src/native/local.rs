@@ -97,7 +97,7 @@ pub(super) fn export(root: &Path, packages: &mut Packages) -> Result<()> {
         let key = graph::child("", &name);
         ensure!(
             record(root, &name, &spec)? == packages[&key],
-            "stale local package {name}; run nv sync"
+            "stale local package {name}; run jsl sync"
         );
         let relative = spec[5..].trim_start_matches("./").trim_end_matches('/');
         let data: Value = serde_json::from_slice(&read(&target(root, &spec)?, MANIFEST)?)?;

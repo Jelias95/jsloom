@@ -119,17 +119,17 @@ fn manager(dir: &Path, data: &Value, preferred: Option<&str>) -> Result<String> 
     if lock.try_exists()? || lock.is_symlink() {
         ensure!(
             lock.symlink_metadata()?.is_file(),
-            "nv.lock must be a regular file"
+            "jsloom.lock must be a regular file"
         );
         ensure!(
             preferred.is_none_or(|p| p == crate::native::NAME),
-            "nv.lock selects native mode; use nv migrate --rollback to restore the original manager"
+            "jsloom.lock selects native mode; use jsl migrate --rollback to restore the original manager"
         );
         return Ok(crate::native::NAME.into());
     }
     ensure!(
         preferred != Some(crate::native::NAME),
-        "no nv.lock; use nv migrate or nv init --native"
+        "no jsloom.lock; use jsl migrate or jsl init --native"
     );
     let mut locked = None;
     for &(file, name) in LOCKS {
@@ -218,7 +218,7 @@ pub fn root_for(package: &Path) -> Result<PathBuf> {
 
 impl Project {
     pub fn find(start: &Path, preferred: Option<&str>) -> Result<Self> {
-        let package = nearest(start).context("no package.json found; run `nv init` first")?;
+        let package = nearest(start).context("no package.json found; run `jsl init` first")?;
         let mut package_data = manifest(package)?;
         let parent = workspace_parent(package, &package_data)?;
         let (root, data, members) = match parent {
@@ -279,7 +279,7 @@ impl Project {
     pub fn script(&self, name: &str) -> Result<()> {
         if name.starts_with('-') || !self.scripts[name].is_string() {
             bail!(
-                "no script {name:?} in {}; use `nv run` to list scripts",
+                "no script {name:?} in {}; use `jsl run` to list scripts",
                 self.package.display()
             );
         }

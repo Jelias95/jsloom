@@ -24,7 +24,7 @@ struct Found {
 }
 
 pub(super) fn disabled() -> bool {
-    env::var_os("NV_MANAGED_ONLY").is_some_and(|value| value.as_encoded_bytes() == b"1")
+    env::var_os("JSLOOM_MANAGED_ONLY").is_some_and(|value| value.as_encoded_bytes() == b"1")
 }
 
 fn env_dir(key: &str) -> Option<PathBuf> {

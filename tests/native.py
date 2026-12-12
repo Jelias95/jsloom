@@ -15,7 +15,7 @@ from agents import ProjectCase
 class NativeTests(ProjectCase):
     def setUp(self):
         super().setUp()
-        self.lock = self.app / "nv.lock"
+        self.lock = self.app / "jsloom.lock"
         self.source = self.app / "package-lock.json"
         self.modules = self.app / "node_modules"
         self.env["HTTPS_PROXY"] = "http://127.0.0.1:1"
@@ -76,34 +76,34 @@ class NativeTests(ProjectCase):
         manifest.write_text(json.dumps(data))
         code = target / "index.js"
         code.write_text("module.exports = 'first'")
-        self.nv("init", "--native")
-        self.nv("add", "../local lib")
+        self.jsl("init", "--native")
+        self.jsl("add", "../local lib")
         installed = self.modules / "@sample/lib"
         self.assertTrue(installed.is_symlink() and installed.samefile(target))
-        self.nv("doctor")
+        self.jsl("doctor")
         installed.unlink()
         installed.symlink_to(self.base)
-        self.nv("doctor", code=1)
-        self.nv("sync", "--locked")
+        self.jsl("doctor", code=1)
+        self.jsl("sync", "--locked")
         self.assertTrue(installed.samefile(target))
         code.write_text("module.exports = 'second'")
         self.assertEqual(
-            self.nv("node", "-p", "require('@sample/lib')").stdout.strip(), "second"
+            self.jsl("node", "-p", "require('@sample/lib')").stdout.strip(), "second"
         )
-        self.nv("export", "--manager", "npm")
+        self.jsl("export", "--manager", "npm")
         self.assertEqual(
             json.loads(self.source.read_text())["packages"]["node_modules/@sample/lib"],
             {"link": True, "resolved": "../local lib"},
         )
         data["version"] = "1.0.1"
         manifest.write_text(json.dumps(data))
-        self.nv("doctor", code=1)
+        self.jsl("doctor", code=1)
         before = self.lock.read_bytes()
-        self.nv("sync", "--locked", code=1)
+        self.jsl("sync", "--locked", code=1)
         self.assertEqual(before, self.lock.read_bytes())
-        self.nv("sync")
-        self.nv("sync", "--offline")
-        self.nv("remove", "@sample/lib")
+        self.jsl("sync")
+        self.jsl("sync", "--offline")
+        self.jsl("remove", "@sample/lib")
         self.assertFalse(installed.exists())
         self.assertEqual(code.read_text(), "module.exports = 'second'")
 
@@ -120,10 +120,10 @@ class NativeTests(ProjectCase):
             "node_modules/lib": {"link": True, "resolved": "../lib"},
         }
         self.source.write_text(json.dumps({"lockfileVersion": 3, "packages": packages}))
-        self.nv("migrate", "--verify")
-        self.nv("sync", "--offline")
+        self.jsl("migrate", "--verify")
+        self.jsl("sync", "--offline")
         self.assertTrue((self.modules / "lib").samefile(lib))
-        self.nv("migrate", "--rollback")
+        self.jsl("migrate", "--rollback")
         self.assertFalse(self.lock.exists())
         self.assertEqual(json.loads((lib / "package.json").read_text()), contents)
 
@@ -132,16 +132,16 @@ class NativeTests(ProjectCase):
         target.mkdir()
         (target / "package.json").write_text('{"name":"local","version":"1.0.0"}')
         (self.app / "redirect").symlink_to(target)
-        self.nv("init", "--native")
-        self.nv("add", "./redirect", code=1)
-        self.nv("add", "../lib")
+        self.jsl("init", "--native")
+        self.jsl("add", "./redirect", code=1)
+        self.jsl("add", "../lib")
         lock = json.loads(self.lock.read_text())
         lock["packages"]["node_modules/local/node_modules/injected"] = {
             "version": "1.0.0"
         }
         self.lock.write_text(json.dumps(lock))
         self.assertIn(
-            "inside a linked package", self.nv("sync", "--locked", code=1).stderr
+            "inside a linked package", self.jsl("sync", "--locked", code=1).stderr
         )
         self.assertFalse((target / "node_modules").exists())
 
@@ -155,7 +155,7 @@ class NativeTests(ProjectCase):
             },
             pax={"comment": "git archive"},
         )
-        report = json.loads(self.nv("migrate", "--verify", "--json").stdout)
+        report = json.loads(self.jsl("migrate", "--verify", "--json").stdout)
         self.assertEqual(report["requires_build"], ["@sample/tool@1.2.3"])
         allow = ["--allow-build", "@sample/tool@1.2.3"]
         for flags in (
@@ -164,10 +164,10 @@ class NativeTests(ProjectCase):
             ["--offline", *allow],
             ["--hardlink", *allow],
         ):
-            self.nv("sync", *flags, code=1)
+            self.jsl("sync", *flags, code=1)
         self.assertFalse(marker.exists())
-        self.nv("sync", "--locked", *allow)
-        self.nv("sync", code=1)
+        self.jsl("sync", "--locked", *allow)
+        self.jsl("sync", code=1)
         self.assertEqual(
             marker.read_text().splitlines(),
             [
@@ -176,23 +176,23 @@ class NativeTests(ProjectCase):
                 "@sample/tool:postinstall",
             ],
         )
-        self.assertEqual(self.nv("exec", "--no-sync", "hello").stdout.strip(), "[]")
+        self.assertEqual(self.jsl("exec", "--no-sync", "hello").stdout.strip(), "[]")
 
     def test_root_script_requires_approval_and_rolls_back_on_failure(self):
         self.fixture()
         data = json.loads(self.manifest.read_text())
         data["scripts"]["postinstall"] = "hello > built && test ! -f fail"
         self.manifest.write_text(json.dumps(data))
-        self.nv("migrate", "--verify")
-        self.nv("sync", code=1)
+        self.jsl("migrate", "--verify")
+        self.jsl("sync", code=1)
         self.assertFalse((self.app / "built").exists())
-        self.nv("sync", "--allow-build", "root")
+        self.jsl("sync", "--allow-build", "root")
         self.assertEqual((self.app / "built").read_text().strip(), "[]")
         old = self.modules.stat().st_ino
         (self.app / "fail").touch()
-        self.nv("sync", "--allow-build", "root", code=1)
+        self.jsl("sync", "--allow-build", "root", code=1)
         self.assertEqual(self.modules.stat().st_ino, old)
-        self.nv("doctor")
+        self.jsl("doctor")
 
     def test_alias_build_approval_uses_actual_name_and_cached_bytes(self):
         cached = self.fixture(scripts={"install": "echo ok > built"})
@@ -213,67 +213,67 @@ class NativeTests(ProjectCase):
         lock["packages"]["node_modules/cli"] = {**tool, "name": "@sample/tool"}
         self.manifest.write_text(json.dumps(root))
         self.source.write_text(json.dumps(lock))
-        self.nv("migrate", "--verify")
-        self.nv("sync", "--allow-build", "cli@1.2.3", code=1)
-        self.nv("sync", "--allow-build", "@sample/tool@1.2.3")
+        self.jsl("migrate", "--verify")
+        self.jsl("sync", "--allow-build", "cli@1.2.3", code=1)
+        self.jsl("sync", "--allow-build", "@sample/tool@1.2.3")
         self.assertEqual((self.modules / "cli/built").read_text().strip(), "ok")
         entry.write_bytes(b"damaged")
         self.assertIn(
             "integrity",
-            self.nv("sync", "--allow-build", "@sample/tool@1.2.3", code=1).stderr,
+            self.jsl("sync", "--allow-build", "@sample/tool@1.2.3", code=1).stderr,
         )
 
     def test_preview_migrate_launch_sleep_restore_and_rollback(self):
         cache = self.fixture()
         before = {f: f.read_bytes() for f in self.app.iterdir()}
-        plan = json.loads(self.nv("migrate", "--dry-run", "--json").stdout)
+        plan = json.loads(self.jsl("migrate", "--dry-run", "--json").stdout)
         self.assertEqual(plan["packages"], 1)
         self.assertEqual(before, {f: f.read_bytes() for f in self.app.iterdir()})
-        self.nv("migrate")
-        self.assertEqual(json.loads(self.nv("info", "--json").stdout)["manager"], "nv")
+        self.jsl("migrate")
+        self.assertEqual(json.loads(self.jsl("info", "--json").stdout)["manager"], "jsloom")
         args = ["a b", "--flag", "$(echo nope)", "it's fine"]
-        self.assertEqual(json.loads(self.nv("run", "test", "--", *args).stdout), args)
+        self.assertEqual(json.loads(self.jsl("run", "test", "--", *args).stdout), args)
         self.assertEqual(
-            json.loads(self.nv("exec", "--no-sync", "hello", *args).stdout), args
+            json.loads(self.jsl("exec", "--no-sync", "hello", *args).stdout), args
         )
         (self.modules / "@sample/tool/cli.cjs").write_text("broken")
-        self.nv("sleep", "--apply")
+        self.jsl("sleep", "--apply")
         self.assertFalse(self.modules.exists())
         self.assertTrue(cache.is_file())
-        self.assertEqual(json.loads(self.nv("run", "test", "ok").stdout), ["ok"])
-        self.nv("migrate", "--rollback", "--dry-run")
+        self.assertEqual(json.loads(self.jsl("run", "test", "ok").stdout), ["ok"])
+        self.jsl("migrate", "--rollback", "--dry-run")
         self.assertTrue(self.lock.exists())
-        self.nv("migrate", "--rollback")
+        self.jsl("migrate", "--rollback")
         self.assertFalse(self.lock.exists())
-        self.assertEqual(json.loads(self.nv("info", "--json").stdout)["manager"], "npm")
+        self.assertEqual(json.loads(self.jsl("info", "--json").stdout)["manager"], "npm")
         self.assertEqual(before, {f: f.read_bytes() for f in before})
 
     def test_worktrees_share_only_on_request_and_reject_damaged_content(self):
         self.fixture()
-        self.nv("migrate")
+        self.jsl("migrate")
         other = self.base / "second"
         shutil.copytree(self.app, other)
-        self.nv("sync", "--offline", "--hardlink")
-        self.nv("sync", "--offline", "--hardlink", cwd=other)
+        self.jsl("sync", "--offline", "--hardlink")
+        self.jsl("sync", "--offline", "--hardlink", cwd=other)
         a = self.modules / "@sample/tool/cli.cjs"
         b = other / "node_modules/@sample/tool/cli.cjs"
         self.assertTrue(a.samefile(b))
         self.assertEqual(a.stat().st_mode & 0o222, 0)
-        self.assertEqual(self.nv("exec", "--no-sync", "hello").stdout.strip(), "[]")
-        self.nv("sync", "--offline", cwd=other)
+        self.assertEqual(self.jsl("exec", "--no-sync", "hello").stdout.strip(), "[]")
+        self.jsl("sync", "--offline", cwd=other)
         self.assertFalse(a.samefile(b))
         a.chmod(0o755)
         a.write_text("damaged")
         a.chmod(0o555)
-        self.nv("sync", "--hardlink", "--offline", cwd=other, code=1)
+        self.jsl("sync", "--hardlink", "--offline", cwd=other, code=1)
         self.assertEqual(
-            self.nv("exec", "--no-sync", "hello", cwd=other).stdout.strip(), "[]"
+            self.jsl("exec", "--no-sync", "hello", cwd=other).stdout.strip(), "[]"
         )
 
     def test_registry_failure_restores_files_and_last_working_install(self):
         self.fixture()
-        self.nv("migrate")
-        self.nv("sync", "--offline")
+        self.jsl("migrate")
+        self.jsl("sync", "--offline")
         before = {file: file.read_bytes() for file in (self.manifest, self.lock)}
         with sqlite3.connect(self.home / "registry.db") as db:
             db.execute(
@@ -281,18 +281,18 @@ class NativeTests(ProjectCase):
                 "BEGIN SELECT RAISE(ABORT, 'cannot commit'); END"
             )
         db.close()
-        self.assertIn("cannot commit", self.nv("remove", "@sample/tool", code=1).stderr)
+        self.assertIn("cannot commit", self.jsl("remove", "@sample/tool", code=1).stderr)
         self.assertEqual(before, {file: file.read_bytes() for file in before})
-        self.assertEqual(self.nv("exec", "--no-sync", "hello").stdout.strip(), "[]")
+        self.assertEqual(self.jsl("exec", "--no-sync", "hello").stdout.strip(), "[]")
 
     def test_locked_drift_and_offline_miss_do_not_publish(self):
         archive = self.fixture()
-        self.nv("migrate")
+        self.jsl("migrate")
         lock = self.lock.read_bytes()
         archive.unlink()
-        self.assertIn("not cached", self.nv("sync", "--offline", code=1).stderr)
+        self.assertIn("not cached", self.jsl("sync", "--offline", code=1).stderr)
         self.manifest.write_text("{}")
-        self.nv("sync", "--locked", code=1)
+        self.jsl("sync", "--locked", code=1)
         self.assertEqual(self.lock.read_bytes(), lock)
         self.assertFalse(self.modules.exists())
 
@@ -303,37 +303,37 @@ class NativeTests(ProjectCase):
         sentinel.write_text("keep")
         original = self.manifest.read_bytes()
         self.manifest.write_text("{}")
-        self.nv("migrate", code=1)
+        self.jsl("migrate", code=1)
         self.assertFalse(self.lock.exists())
         self.manifest.write_bytes(original)
-        plan = json.loads(self.nv("migrate", "--dry-run", "--json").stdout)
+        plan = json.loads(self.jsl("migrate", "--dry-run", "--json").stdout)
         self.assertTrue(plan["move_node_modules"])
-        self.nv("migrate")
-        self.nv("sync", code=1)
+        self.jsl("migrate")
+        self.jsl("sync", code=1)
         self.assertEqual(sentinel.read_text(), "keep")
         self.source.write_bytes(self.source.read_bytes() + b"\n")
-        self.nv("migrate", "--rollback", code=1)
+        self.jsl("migrate", "--rollback", code=1)
         self.assertTrue(self.lock.exists())
 
     def test_forged_marker_cannot_authorize_replacement(self):
         self.fixture()
-        self.nv("migrate")
-        self.nv("sync")
+        self.jsl("migrate")
+        self.jsl("sync")
         self.modules.rename(self.app / "original")
         self.modules.mkdir()
-        (self.modules / ".nv-installed").touch()
+        (self.modules / ".jsloom-installed").touch()
         sentinel = self.modules / "local"
         sentinel.write_text("unsaved")
-        self.nv("sync", code=1)
+        self.jsl("sync", code=1)
         self.assertEqual(sentinel.read_text(), "unsaved")
 
     def test_dependency_removal_blocks_lossy_rollback(self):
         self.fixture()
-        self.nv("migrate")
-        self.nv("sync")
-        self.nv("remove", "@sample/tool")
+        self.jsl("migrate")
+        self.jsl("sync")
+        self.jsl("remove", "@sample/tool")
         self.assertFalse((self.modules / ".bin/hello").exists())
-        self.nv("migrate", "--rollback", code=1)
+        self.jsl("migrate", "--rollback", code=1)
         self.assertTrue(self.lock.exists())
 
     def test_refuses_unsupported_sources_without_writing_a_lock(self):
@@ -344,31 +344,31 @@ class NativeTests(ProjectCase):
             "https://registry.npmjs.org/different/-/different-1.2.3.tgz"
         )
         self.source.write_text(json.dumps(lock))
-        self.nv("migrate", code=1)
+        self.jsl("migrate", code=1)
         self.assertFalse(self.lock.exists())
         self.assertFalse(self.modules.exists())
 
     def test_integrity_failure_preserves_ready_install(self):
         cache = self.fixture()
-        self.nv("migrate")
-        self.nv("sync")
+        self.jsl("migrate")
+        self.jsl("sync")
         cache.write_bytes(b"corrupted")
-        self.assertIn("integrity", self.nv("sync", code=1).stderr)
-        self.assertEqual(self.nv("exec", "--no-sync", "hello").stdout.strip(), "[]")
+        self.assertIn("integrity", self.jsl("sync", code=1).stderr)
+        self.assertEqual(self.jsl("exec", "--no-sync", "hello").stdout.strip(), "[]")
 
     def test_rejects_builds_and_links_discovered_in_archive(self):
         for files, link in [({"binding.gyp": "{}"}, False), ({}, True)]:
             with self.subTest(files=files, link=link):
                 self.fixture(extra=files, link=link)
-                self.nv("migrate")
-                self.nv("sync", code=1)
+                self.jsl("migrate")
+                self.jsl("sync", code=1)
                 self.assertFalse(self.modules.exists())
-                self.nv("migrate", "--rollback")
+                self.jsl("migrate", "--rollback")
 
     def test_verified_preview_rejects_unreported_build_before_migration(self):
         self.fixture(extra={"binding.gyp": "{}"})
-        self.nv("migrate", "--dry-run")
-        self.nv("migrate", "--verify", code=1)
+        self.jsl("migrate", "--dry-run")
+        self.jsl("migrate", "--verify", code=1)
         self.assertFalse(self.lock.exists())
         self.assertFalse(self.modules.exists())
 
@@ -391,39 +391,39 @@ class NativeTests(ProjectCase):
         }
         source = self.app / "bun.lock"
         source.write_text(json.dumps(bun))
-        self.assertIn("missing @sample/server", self.nv("migrate", code=1).stderr)
+        self.assertIn("missing @sample/server", self.jsl("migrate", code=1).stderr)
         metadata["optionalPeers"] = ["@sample/server"]
         source.write_text(json.dumps(bun))
-        self.nv("migrate", "--verify")
-        self.nv("sync", "--offline")
-        self.assertEqual(self.nv("exec", "--no-sync", "hello").stdout.strip(), "[]")
-        self.nv("migrate", "--rollback")
+        self.jsl("migrate", "--verify")
+        self.jsl("sync", "--offline")
+        self.assertEqual(self.jsl("exec", "--no-sync", "hello").stdout.strip(), "[]")
+        self.jsl("migrate", "--rollback")
         self.assertFalse(self.lock.exists())
 
     def test_verified_exports_round_trip_without_changing_source(self):
         self.fixture()
-        self.nv("migrate", "--verify")
+        self.jsl("migrate", "--verify")
         original = self.lock.read_bytes()
         for target in ["npm", "pnpm", "yarn"]:
             with self.subTest(target=target):
                 dest = self.base / target
                 dest.mkdir()
                 shutil.copy(self.manifest, dest)
-                self.nv("export", "--manager", target, "--output-dir", dest)
+                self.jsl("export", "--manager", target, "--output-dir", dest)
                 report = json.loads(
-                    self.nv(
+                    self.jsl(
                         "migrate", "--dry-run", "--verify", "--json", cwd=dest
                     ).stdout
                 )
                 self.assertTrue(report["verified"])
                 self.assertEqual(report["active_packages"], 1)
-                self.assertFalse((dest / "nv.lock").exists())
+                self.assertFalse((dest / "jsloom.lock").exists())
         self.assertEqual(original, self.lock.read_bytes())
-        self.nv("migrate", "--rollback")
+        self.jsl("migrate", "--rollback")
         self.assertFalse(self.lock.exists())
 
     def test_native_init_script_order_export_and_no_clobber(self):
-        self.nv("init", "--native")
+        self.jsl("init", "--native")
         data = json.loads(self.manifest.read_text())
         data["scripts"] = {
             event: 'echo "$npm_lifecycle_event"'
@@ -431,13 +431,13 @@ class NativeTests(ProjectCase):
         }
         self.manifest.write_text(json.dumps(data))
         self.assertEqual(
-            self.nv("run", "check").stdout.splitlines(),
+            self.jsl("run", "check").stdout.splitlines(),
             ["precheck", "check", "postcheck"],
         )
-        self.nv("export", "--manager", "npm")
+        self.jsl("export", "--manager", "npm")
         self.assertEqual(json.loads(self.source.read_text())["lockfileVersion"], 3)
         self.source.write_text("keep")
-        self.nv("export", "--manager", "npm", code=1)
+        self.jsl("export", "--manager", "npm", code=1)
         self.assertEqual(self.source.read_text(), "keep")
 
 

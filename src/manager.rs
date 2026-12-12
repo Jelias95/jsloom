@@ -92,7 +92,7 @@ fn provision(
     if bin.join(name).is_file() {
         return Ok(bin);
     }
-    ensure!(allow_install, "{name}@{pin} not installed; run nv sync");
+    ensure!(allow_install, "{name}@{pin} not installed; run jsl sync");
     fs::create_dir_all(&managers)?;
     let lock = fs::File::options()
         .create(true)
@@ -106,7 +106,7 @@ fn provision(
     let staging = tempfile::tempdir_in(&managers)?;
     let tmp = staging.path();
     let source = format!("{package}@{version}");
-    eprintln!("nv: provisioning {source}");
+    eprintln!("jsl: provisioning {source}");
     let mut npm = command(home, node, &node.bin, "npm")?;
     if let Some(hash) = integrity {
         let pack = command(home, node, &node.bin, "npm")?
@@ -149,7 +149,7 @@ fn provision(
         tmp.join("node_modules").join(package).join("package.json"),
     )?)?;
     fs::write(
-        bins.join(".nv-version"),
+        bins.join(".jsloom-version"),
         metadata["version"]
             .as_str()
             .context("missing manager version")?,
@@ -193,7 +193,7 @@ impl Manager {
                 .context("missing bundled npm version")?
                 .to_owned()
         } else {
-            fs::read_to_string(bin.join(".nv-version"))?
+            fs::read_to_string(bin.join(".jsloom-version"))?
         };
         let bin = if name == "pnpm" && native().join("pnpm").is_file() {
             native()
@@ -234,7 +234,7 @@ impl Manager {
             _ => unreachable!(),
         };
         let mut cmd = self.cmd(home, node, &project.package)?;
-        cmd.env("NV_INSTALL_ROOT", &project.root).arg(verb);
+        cmd.env("JSLOOM_INSTALL_ROOT", &project.root).arg(verb);
         if dev {
             cmd.arg("-D");
         }
@@ -249,11 +249,11 @@ impl Manager {
         rebuild: bool,
     ) -> Result<()> {
         let mut cmd = self.cmd(home, node, &project.root)?;
-        cmd.env("NV_INSTALL_ROOT", &project.root);
+        cmd.env("JSLOOM_INSTALL_ROOT", &project.root);
         let locked = project.locked();
         let existing = project.root.join("node_modules").try_exists()?;
         eprintln!(
-            "nv: syncing {} with {} (Node {})",
+            "jsl: syncing {} with {} (Node {})",
             project.root.display(),
             self.id,
             node.version
@@ -285,7 +285,7 @@ impl Manager {
         if existing && rebuild && (self.name == "npm" || self.id.starts_with("yarn@4.")) {
             check(
                 self.cmd(home, node, &project.root)?
-                    .env("NV_INSTALL_ROOT", &project.root)
+                    .env("JSLOOM_INSTALL_ROOT", &project.root)
                     .arg("rebuild")
                     .status()?,
                 "native dependency rebuild",

@@ -22,7 +22,7 @@ pub fn lease(home: &Path, collecting: bool) -> Result<File> {
     let file = open(&home.join("usage.lock"))?;
     if collecting {
         file.try_lock()
-            .context("an nv command is active; cannot collect")?;
+            .context("a jsl command is active; cannot collect")?;
     } else {
         file.try_lock_shared().context("nv cleanup is running")?;
     }
@@ -47,7 +47,7 @@ impl ProjectGuard {
             Sha256::digest(root.as_os_str().as_encoded_bytes())
         ));
         let gate = open(&key.with_extension("prepare"))?;
-        if wait && env::var_os("NV_INSTALL_ROOT").is_none() {
+        if wait && env::var_os("JSLOOM_INSTALL_ROOT").is_none() {
             gate.lock()?;
         } else {
             gate.try_lock()

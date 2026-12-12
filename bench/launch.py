@@ -23,7 +23,7 @@ def benchmark(options, tmp):
     home = tmp / "home"
     env = dict(
         os.environ,
-        NV_HOME=str(home),
+        JSLOOM_HOME=str(home),
         npm_config_cache=str(home / "cache/npm"),
         npm_config_fund="false",
         npm_config_audit="false",
@@ -39,7 +39,7 @@ def benchmark(options, tmp):
         member = packages / f"p{i}"
         member.mkdir()
         (member / "package.json").write_text(
-            json.dumps({"name": f"nv-p{i}", "version": "1.0.0"})
+            json.dumps({"name": f"jsloom-p{i}", "version": "1.0.0"})
         )
         # These subdirectories do not participate in workspace resolution.
         for j in range(12):
@@ -48,7 +48,7 @@ def benchmark(options, tmp):
     (tmp / "package.json").write_text(
         json.dumps(
             {
-                "name": "nv-bench",
+                "name": "jsloom-bench",
                 "private": True,
                 "workspaces": ["packages/*"],
                 "scripts": {"probe": "node probe.cjs"},
@@ -110,7 +110,7 @@ def benchmark(options, tmp):
                 stderr=subprocess.PIPE,
             )
             elapsed = (time.perf_counter_ns() - start) / 1_000_000
-            if result.returncode or b"nv: syncing" in result.stderr:
+            if result.returncode or b"jsl: syncing" in result.stderr:
                 raise RuntimeError(
                     f"{key}: not a warm success: {result.stderr.decode()}"
                 )
@@ -134,7 +134,7 @@ def benchmark(options, tmp):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=executable, default="target/release/nv")
+    parser.add_argument("--binary", type=executable, default="target/release/jsl")
     parser.add_argument("--baseline", type=executable)
     parser.add_argument("--projects", type=int, default=100)
     parser.add_argument("--runs", type=int, default=21)

@@ -161,11 +161,11 @@ impl Build {
         bins.push(node.bin.clone());
         let search = env::join_paths(bins.into_iter().chain(env::split_paths(&inherited)))?;
         for (event, script) in &self.scripts {
-            eprintln!("nv: {} {event}", self.selector);
+            eprintln!("jsl: {} {event}", self.selector);
             let status = manager::command(home, node, &node.bin, "/bin/sh")?
                 .current_dir(&cwd)
                 .env("PATH", &search)
-                .env("NV_INSTALL_ROOT", root)
+                .env("JSLOOM_INSTALL_ROOT", root)
                 .env("INIT_CWD", root)
                 .env("npm_package_json", cwd.join("package.json"))
                 .env(
