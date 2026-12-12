@@ -72,7 +72,17 @@ pub enum Action {
         json: bool,
     },
     /// Install dependencies even if the project looks current.
-    Sync,
+    Sync {
+        /// Native: reject drift instead of resolving new versions.
+        #[arg(long)]
+        locked: bool,
+        /// Native: require local Node and cached artifacts; implies --locked.
+        #[arg(long)]
+        offline: bool,
+        /// Native: share read-only files on one filesystem. Never chmod them.
+        #[arg(long)]
+        hardlink: bool,
+    },
     /// List scripts, or sync when necessary and run a package script.
     Run {
         /// Require an existing runtime, manager and up-to-date install.

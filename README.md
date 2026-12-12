@@ -20,7 +20,7 @@ Existing projects stay in **compatibility mode**: no nv manifest, extra lockfile
 Linux/WSL2 with glibc, `curl`, `tar`, gzip and CA certificates. The release binary is for x86-64, built on Ubuntu 24.04. Linux arm64 is supported in source but untested.
 
 ```sh
-gh release download v0.4.0 -R Jelias95/nv -p nv-linux-x86_64
+gh release download v0.5.0 -R Jelias95/nv -p nv-linux-x86_64
 install -Dm755 nv-linux-x86_64 ~/.local/bin/nv
 nv --version
 ```
@@ -58,7 +58,9 @@ Rollback checks the original lock digest and reconstructed graph. It refuses to 
 
 Supported import formats: npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, and flat text Bun v1/v2. Use compatibility mode for Yarn, binary Bun locks, workspace graphs, private registries, custom manager configuration, aliases, patches, Git/file dependencies, install hooks and native builds. Peer requirements must already be representable in the graph. Unsupported inputs fail rather than silently changing managers. This is not a full reproduction of npm's dependency solver.
 
-Verified SHA-512/SHA-256 tarballs are shared by digest in `$NV_HOME/store`. Each installation extracts its own writable files, so editing one checkout cannot change another through a hardlink. This shares downloads, **not** the expanded `node_modules` allocation. `nv storage` includes this store; `nv gc` does not prune it.
+`nv sync --locked` refuses native dependency drift. `nv sync --offline` also refuses to download Node or packages. Both require `nv.lock`. Verified SHA-512/SHA-256 tarballs live in `$NV_HOME/store`. On filesystems supporting reflinks, nv clones verified expanded files copy-on-write. Elsewhere (including typical WSL ext4) it extracts isolated writable copies. `nv storage` counts hardlinks once but cannot account for shared reflink extents. GC does not prune this store.
+
+`nv sync --hardlink` explicitly shares read-only files across trusted checkouts on one filesystem. **Changing permissions and then writing to these files can damage every linked checkout.** Do not use it with tools that modify dependencies. A plain `nv sync --offline` returns to isolated files. Expanded files are checked against their saved digests before reuse.
 
 ## Discovery and dashboard
 

@@ -90,16 +90,29 @@ pub fn execute(
     let root = &project.root;
     let launch = matches!(action, Action::Run { .. } | Action::Exec { .. });
     let guard = ProjectGuard::acquire(home, root, launch)?;
+    if let Action::Sync {
+        locked,
+        offline,
+        hardlink,
+    } = action
+    {
+        ensure!(
+            project.manager == native::NAME || !(*locked || *offline || *hardlink),
+            "sync flags require nv.lock; use nv migrate --dry-run first"
+        );
+    }
     let allow_install = !matches!(
         action,
-        Action::Run { no_sync: true, .. } | Action::Exec { no_sync: true, .. }
+        Action::Run { no_sync: true, .. }
+            | Action::Exec { no_sync: true, .. }
+            | Action::Sync { offline: true, .. }
     );
     let node = node::for_project(home, &project.node, allow_install)?;
     let backend = Backend::select(home, &node, project, allow_install)?;
     let warm = launch && db.current(root, &project.stamp(&node.version, backend.id())?)?;
     if !warm {
         ensure!(
-            allow_install,
+            allow_install || matches!(action, Action::Sync { .. }),
             "dependencies not current in {}; run nv sync",
             root.display()
         );

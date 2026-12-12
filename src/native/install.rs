@@ -88,6 +88,18 @@ pub fn sync(home: &Path, project: &Project, action: &Action, db: &Registry) -> R
     graph::dependencies(&data, true)?;
     let changed = edit(&mut data, action)?;
     let resolve = changed || !graph::same_inputs(&data, previous);
+    let (locked, offline, hardlink) = match action {
+        Action::Sync {
+            locked,
+            offline,
+            hardlink,
+        } => (*locked || *offline, *offline, *hardlink),
+        _ => (false, false, false),
+    };
+    ensure!(
+        !locked || !resolve,
+        "nv.lock is stale; run nv sync without --locked to update"
+    );
     if resolve {
         graph::validate(previous, &lock.packages)?;
         lock.packages = resolve::update(&data, &lock.packages)?;
@@ -122,7 +134,7 @@ pub fn sync(home: &Path, project: &Project, action: &Action, db: &Registry) -> R
     );
     let temp = tempfile::tempdir_in(root)?;
     let stage = temp.path();
-    store::materialize(home, &lock.packages, &active, stage)?;
+    store::materialize(home, &lock.packages, &active, stage, offline, hardlink)?;
     let mut files = Vec::new();
     ensure!(
         project.stamp("", NAME)? == original,

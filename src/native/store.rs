@@ -1,3 +1,4 @@
+mod expanded;
 use super::{Packages, fetch, graph};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -71,13 +72,14 @@ impl Artifact<'_> {
         Ok(file)
     }
 
-    fn open(&self, home: &Path) -> Result<File> {
+    fn open(&self, home: &Path, offline: bool) -> Result<File> {
         let store = home.join("store").join(self.algorithm);
         let key = crate::native::hex(&self.digest);
         let path = store.join(format!("{key}.tgz"));
         if path.try_exists()? {
             return self.verified(File::open(path)?);
         }
+        ensure!(!offline, "not cached for offline sync: {}", self.url);
         fs::create_dir_all(&store)?;
         let lock = File::options()
             .write(true)
@@ -150,32 +152,35 @@ fn extract(file: File, dir: &Path) -> Result<Value> {
     Ok(manifest)
 }
 
-fn bins(parent: &Path, name: &str, manifest: &Value) -> Result<()> {
+fn executables(manifest: &Value, mut install: impl FnMut(&str, &Path) -> Result<()>) -> Result<()> {
     let Some(bin) = manifest.get("bin") else {
         return Ok(());
     };
-    let link = |alias: &str, raw: &str| -> Result<()> {
+    let mut link = |alias: &str, raw: &str| -> Result<()> {
         let file = Path::new(raw.trim_start_matches("./"));
         ensure!(
             graph::valid_name(alias) && !alias.contains('/') && relative(file),
             "invalid binary {alias:?}: {raw:?}"
         );
-        let target = parent.join(name).join(file);
-        ensure!(target.is_file(), "missing binary {target:?}");
-        fs::set_permissions(target, fs::Permissions::from_mode(0o755))?;
-        let folder = parent.join(".bin");
-        fs::create_dir_all(&folder)?;
-        symlink(Path::new("..").join(name).join(file), folder.join(alias))
-            .with_context(|| format!("conflicting executable {alias}"))
+        ensure!(!file.as_os_str().is_empty(), "empty binary path");
+        install(alias, file)
     };
     match bin {
-        Value::String(path) => link(name.rsplit('/').next().unwrap(), path)?,
+        Value::String(path) => link(
+            manifest["name"]
+                .as_str()
+                .context("missing package name")?
+                .rsplit('/')
+                .next()
+                .unwrap(),
+            path,
+        )?,
         Value::Object(commands) => {
             for (alias, file) in commands {
                 link(alias, file.as_str().context("invalid bin path")?)?;
             }
         }
-        _ => bail!("invalid bin declaration for {name}"),
+        _ => bail!("invalid bin declaration for {}", manifest["name"]),
     }
     Ok(())
 }
@@ -185,14 +190,21 @@ pub fn materialize(
     packages: &Packages,
     active: &BTreeSet<&str>,
     stage: &Path,
+    offline: bool,
+    hardlink: bool,
 ) -> Result<()> {
     fs::create_dir(stage.join("node_modules"))?;
+    if active.is_empty() {
+        return Ok(());
+    }
+    let mode = expanded::Mode::select(home, stage, hardlink)?;
     for &path in active {
         let record = &packages[path];
         let name = graph::name(path)?;
-        let file = source(name, record)?.open(home)?;
-        let manifest =
-            extract(file, &stage.join(path)).with_context(|| format!("extracting {path}"))?;
+        let artifact = source(name, record)?;
+        let file = artifact.open(home, offline)?;
+        let manifest = expanded::install(&artifact, file, home, &stage.join(path), mode)
+            .with_context(|| format!("extracting {path}"))?;
         ensure!(
             manifest["name"] == name && manifest["version"] == record["version"],
             "tarball identity mismatch for {path}"
@@ -206,7 +218,17 @@ pub fn materialize(
             );
         }
         let parent = stage.join(path.strip_suffix(name).unwrap());
-        bins(&parent, name, &manifest)?;
+        executables(&manifest, |alias, file| {
+            let target = parent.join(name).join(file);
+            ensure!(target.is_file(), "missing binary {target:?}");
+            if mode == expanded::Mode::Copy {
+                fs::set_permissions(target, fs::Permissions::from_mode(0o755))?;
+            }
+            let folder = parent.join(".bin");
+            fs::create_dir_all(&folder)?;
+            symlink(Path::new("..").join(name).join(file), folder.join(alias))
+                .with_context(|| format!("conflicting executable {alias}"))
+        })?;
     }
     Ok(())
 }

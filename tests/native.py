@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import json
+import shutil
 import tarfile
 import unittest
 
@@ -88,6 +89,39 @@ class NativeTests(ProjectCase):
         self.assertFalse(self.lock.exists())
         self.assertEqual(json.loads(self.nv("info", "--json").stdout)["manager"], "npm")
         self.assertEqual(before, {f: f.read_bytes() for f in before})
+
+    def test_worktrees_share_only_on_request_and_reject_damaged_content(self):
+        self.fixture()
+        self.nv("migrate")
+        other = self.base / "second"
+        shutil.copytree(self.app, other)
+        self.nv("sync", "--offline", "--hardlink")
+        self.nv("sync", "--offline", "--hardlink", cwd=other)
+        a = self.modules / "@sample/tool/cli.cjs"
+        b = other / "node_modules/@sample/tool/cli.cjs"
+        self.assertTrue(a.samefile(b))
+        self.assertEqual(a.stat().st_mode & 0o222, 0)
+        self.assertEqual(self.nv("exec", "--no-sync", "hello").stdout.strip(), "[]")
+        self.nv("sync", "--offline", cwd=other)
+        self.assertFalse(a.samefile(b))
+        a.chmod(0o755)
+        a.write_text("damaged")
+        a.chmod(0o555)
+        self.nv("sync", "--hardlink", "--offline", cwd=other, code=1)
+        self.assertEqual(
+            self.nv("exec", "--no-sync", "hello", cwd=other).stdout.strip(), "[]"
+        )
+
+    def test_locked_drift_and_offline_miss_do_not_publish(self):
+        archive = self.fixture()
+        self.nv("migrate")
+        lock = self.lock.read_bytes()
+        archive.unlink()
+        self.assertIn("not cached", self.nv("sync", "--offline", code=1).stderr)
+        self.manifest.write_text("{}")
+        self.nv("sync", "--locked", code=1)
+        self.assertEqual(self.lock.read_bytes(), lock)
+        self.assertFalse(self.modules.exists())
 
     def test_stale_migration_does_not_touch_unmanaged_install(self):
         self.fixture()
