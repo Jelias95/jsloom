@@ -13,19 +13,52 @@ nv run test -- --help    # pass flags through to the script
 nv exec tsc --noEmit     # use the project's installed CLI, not a global or npm exec
 ```
 
-No `nv` manifest, extra project lockfile or migration. `nv` delegates installation to the project's package manager. **Run commands only in trusted projects.** Installation and scripts can execute code, use registry credentials and change files just as they would when run directly. Discovery never installs packages. nv doesn't sandbox commands or change your shell unless you opt in.
+Existing projects stay in **compatibility mode**: no nv manifest, extra lockfile or migration. An optional **native backend** uses `package.json` and `nv.lock` instead of delegating installs. **Run commands only in trusted projects.** Installation and scripts can execute code, use registry credentials and change files. Discovery never installs packages. nv doesn't sandbox commands or change your shell unless you opt in.
 
 ## Install
 
 Linux/WSL2 with glibc, `curl`, `tar`, gzip and CA certificates. The release binary is for x86-64, built on Ubuntu 24.04. Linux arm64 is supported in source but untested.
 
 ```sh
-gh release download v0.3.0 -R Jelias95/nv -p nv-linux-x86_64
+gh release download v0.4.0 -R Jelias95/nv -p nv-linux-x86_64
 install -Dm755 nv-linux-x86_64 ~/.local/bin/nv
 nv --version
 ```
 
 Alternatively, with Rust 1.89+ and a C compiler for bundled SQLite, run `cargo install --locked --path .`. Keep the installation directory on PATH. On WSL, keep your repositories and caches on the Linux filesystem.
+
+## Native mode (opt-in)
+
+```sh
+mkdir demo && cd demo
+nv init --native
+nv add is-odd
+nv add -D typescript@5.9.3
+nv exec tsc --version
+nv node -p 'require("is-odd")(3)'
+```
+
+`nv.lock` selects native mode. Native `add`, `remove`, `sync`, `run` and `exec` don't invoke a package manager. The resolver prefers matching locked versions and selects stable public npm releases for new ranges. A bare add saves a caret range. `nv run` uses `/bin/sh` with local binaries on PATH and runs `pre` and `post` scripts around the named script. `nv x` and `nv tool` still use npm.
+
+### Try migration in a clean worktree
+
+```sh
+nv migrate --dry-run --json     # local graph checks only; no downloads or checkout writes
+nv migrate                      # create nv.lock; leave manifest and original lock untouched
+nv sync                         # verify archives and install the selected graph
+nv run --no-sync test
+nv migrate --rollback --dry-run
+nv migrate --rollback           # remove only the unmodified imported lock
+nv sync                         # prepare the original manager's installation
+```
+
+Preview validates versions, edges, platform constraints, registry locations and integrity metadata. It cannot inspect archive contents. If `move_node_modules` is true, move the unmanaged tree aside before native sync; nv will not replace it. A new worktree avoids that step. Native installs use a staging directory and exchange files only after validation. Each exchange is atomic on supported Linux filesystems; the entire multi-file update is **not** crash-atomic.
+
+Rollback checks the original lock digest and reconstructed graph. It refuses to discard a changed graph, restore a different source lock, or undo native dependency edits. Use version control to retain both inputs before making changes. `nv export --manager npm` and `nv export --manager pnpm` create new lockfiles, never overwrite existing files or switch backends. Export to a clean branch or directory with no conflicting manager lockfiles. Preview with `--dry-run`.
+
+Supported import formats: npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, and flat text Bun v1/v2. Use compatibility mode for Yarn, binary Bun locks, workspace graphs, private registries, custom manager configuration, aliases, patches, Git/file dependencies, install hooks and native builds. Peer requirements must already be representable in the graph. Unsupported inputs fail rather than silently changing managers. This is not a full reproduction of npm's dependency solver.
+
+Verified SHA-512/SHA-256 tarballs are shared by digest in `$NV_HOME/store`. Each installation extracts its own writable files, so editing one checkout cannot change another through a hardlink. This shares downloads, **not** the expanded `node_modules` allocation. `nv storage` includes this store; `nv gc` does not prune it.
 
 ## Discovery and dashboard
 
@@ -116,9 +149,17 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
 NV_BIN=target/release/nv python3 tests/agents.py
+NV_BIN=target/release/nv python3 -B tests/native.py
+python3 tests/model.py
 python3 bench/launch.py --binary target/release/nv --projects 100 --runs 21
 ```
 
 The integration suite uses Python 3, Git and a real Node distribution with npm. The benchmark times warm CLI launches in disposable directories, reporting medians and p95. Add `--baseline /path/to/older/nv` to interleave versions with direct Node and npm. Initial setup may download a runtime. These measurements include process startup and the probe, not cold installation time.
+
+`src/cli.rs` parses commands. `src/backend.rs` coordinates checkout leases, runtime selection, freshness checks and handoff. `src/manager.rs` owns compatibility operations. `src/native/` separates lock translation (`migrate`, `pnpm`), registry resolution (`resolve`), graph checks (`graph`), archive verification and extraction (`store`), and staged publication (`install`).
+
+`tests/model.py` exhaustively explores a finite transition system for two launchers, one editor and GC, including non-atomic lock downgrade and early exit. It checks reader/writer and GC exclusion and launch readiness. Negative controls drop the gate or inherited leases and must find counterexamples. This model assumes kernel lock semantics; it doesn't prove the Rust implementation, fairness or crash recovery. Real subprocess tests cover those lock boundaries. An explicit state walk keeps traces and CI reproducible without a solver. TLA+/TLC would suit a larger distributed protocol, Z3 a constraint-based resolver, and Lean a proof of general invariants; none is required by this bounded model.
+
+Regression sources: [npm ci](https://github.com/npm/cli/blob/latest/test/lib/commands/ci.js) (dry-run, out-of-sync installs, build hooks discovered after extraction), [pnpm lockfile import](https://github.com/pnpm/pnpm/blob/main/pnpm/crates/lockfile-import/src/npm/tests.rs) (nested scoped versions), [npm #10442](https://github.com/npm/cli/issues/10442) (removed optional dependencies), [npm #10043](https://github.com/npm/cli/issues/10043) (platform-specific packages), and [pnpm #18903](https://github.com/pnpm/pnpm/issues/18903) (alias/override ambiguity). Tests use independent local fixtures, not live upstream checkouts.
 
 For manual checks, set `NV_HOME` to an isolated absolute directory and use a disposable checkout. Check first run, warm run, `nv sleep --apply`, and restoration; confirm the lockfile and script exit status for the manager under test.
