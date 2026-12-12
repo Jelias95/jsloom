@@ -1,13 +1,19 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{fs, io, path::{Path, PathBuf}};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 use walkdir::WalkDir;
 
 const LOCKS: &[(&str, &str)] = &[
-    ("npm-shrinkwrap.json", "npm"), ("package-lock.json", "npm"),
-    ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
-    ("bun.lock", "bun"), ("bun.lockb", "bun"),
+    ("npm-shrinkwrap.json", "npm"),
+    ("package-lock.json", "npm"),
+    ("pnpm-lock.yaml", "pnpm"),
+    ("yarn.lock", "yarn"),
+    ("bun.lock", "bun"),
+    ("bun.lockb", "bun"),
 ];
 
 pub struct Project {
@@ -27,49 +33,104 @@ fn workspace(dir: &Path, data: &Value) -> bool {
     data.get("workspaces").is_some() || dir.join("pnpm-workspace.yaml").is_file()
 }
 
-fn node_spec(dir: &Path, data: &Value) -> Result<Option<String>> {
+fn declared_runtime(data: &Value) -> Option<&str> {
     for key in ["/devEngines/runtime", "/engines/runtime"] {
         if let Some(decl) = data.pointer(key) {
-            for runtime in decl.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(decl)) {
-                if runtime["name"] == "node" && let Some(spec) = runtime["version"].as_str() {
-                    return Ok(Some(spec.to_owned()));
+            for runtime in decl
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(std::slice::from_ref(decl))
+            {
+                if runtime["name"] == "node"
+                    && let Some(spec) = runtime["version"].as_str()
+                {
+                    return Some(spec);
                 }
             }
         }
     }
+    None
+}
+
+pub fn pin_root(start: &Path) -> Result<PathBuf> {
+    if !start.ancestors().any(|p| p.join("package.json").is_file()) {
+        return Ok(start.into());
+    }
+    let root = Project::find(start, None)?.root;
+    ensure!(
+        declared_runtime(&manifest(&root)?).is_none(),
+        "package.json declares a runtime that would override .node-version"
+    );
+    Ok(root)
+}
+
+pub fn node_spec(dir: &Path, data: &Value) -> Result<Option<String>> {
+    if let Some(spec) = declared_runtime(data) {
+        return Ok(Some(spec.to_owned()));
+    }
     for file in [".node-version", ".nvmrc"] {
         match fs::read_to_string(dir.join(file)) {
             Ok(text) => {
-                let value = text.lines().map(|s| s.split('#').next().unwrap().trim())
-                    .find(|s| !s.is_empty()).with_context(|| format!("empty {file}"))?;
+                let value = text
+                    .lines()
+                    .map(|s| s.split('#').next().unwrap().trim())
+                    .find(|s| !s.is_empty())
+                    .with_context(|| format!("empty {file}"))?;
                 return Ok(Some(value.to_owned()));
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => (),
             Err(err) => return Err(err.into()),
         }
     }
-    Ok(data.pointer("/volta/node").and_then(Value::as_str).map(str::to_owned))
+    Ok(data
+        .pointer("/volta/node")
+        .and_then(Value::as_str)
+        .map(str::to_owned))
 }
 
 fn manager(dir: &Path, data: &Value, preferred: Option<&str>) -> Result<String> {
     let mut locked = None;
     for &(file, name) in LOCKS {
         if dir.join(file).is_file() {
-            ensure!(locked.is_none_or(|x| x == name), "conflicting lockfiles in {}", dir.display());
+            ensure!(
+                locked.is_none_or(|x| x == name),
+                "conflicting lockfiles in {}",
+                dir.display()
+            );
             locked = Some(name);
         }
     }
     let pin = data.get("packageManager").and_then(Value::as_str);
-    let name = pin.map(|s| s.split('@').next().unwrap()).or(locked).or(preferred)
-        .unwrap_or(if dir.join("pnpm-workspace.yaml").is_file() { "pnpm" } else { "npm" });
-    ensure!(locked.is_none_or(|x| x == name) && preferred.is_none_or(|x| x == name),
-        "package manager conflict: packageManager={pin:?}, lockfile={locked:?}, requested={preferred:?}");
-    ensure!(matches!(name, "npm" | "pnpm" | "yarn" | "bun"), "unknown package manager {name}");
-    if let Some(spec) = pin { return Ok(spec.to_owned()); }
+    let name = pin
+        .map(|s| s.split('@').next().unwrap())
+        .or(locked)
+        .or(preferred)
+        .unwrap_or(if dir.join("pnpm-workspace.yaml").is_file() {
+            "pnpm"
+        } else {
+            "npm"
+        });
+    ensure!(
+        locked.is_none_or(|x| x == name) && preferred.is_none_or(|x| x == name),
+        "package manager conflict: packageManager={pin:?}, lockfile={locked:?}, requested={preferred:?}"
+    );
+    ensure!(
+        matches!(name, "npm" | "pnpm" | "yarn" | "bun"),
+        "unknown package manager {name}"
+    );
+    if let Some(spec) = pin {
+        return Ok(spec.to_owned());
+    }
     Ok(match name {
         "pnpm" => "pnpm@10".into(),
         "bun" => "bun@1".into(),
-        "yarn" if dir.join(".yarnrc.yml").is_file() || (locked.is_some() && fs::read_to_string(dir.join("yarn.lock"))?.contains("__metadata:")) => "yarn@4".into(),
+        "yarn"
+            if dir.join(".yarnrc.yml").is_file()
+                || (locked.is_some()
+                    && fs::read_to_string(dir.join("yarn.lock"))?.contains("__metadata:")) =>
+        {
+            "yarn@4".into()
+        }
         "yarn" => "yarn@1".into(),
         _ => "npm".into(),
     })
@@ -77,30 +138,54 @@ fn manager(dir: &Path, data: &Value, preferred: Option<&str>) -> Result<String> 
 
 impl Project {
     pub fn find(start: &Path, preferred: Option<&str>) -> Result<Self> {
-        let package = start.ancestors().find(|p| p.join("package.json").is_file())
+        let package = start
+            .ancestors()
+            .find(|p| p.join("package.json").is_file())
             .context("no package.json found; run `nv init` first")?;
         let mut root = package;
         let mut data = manifest(root)?;
         for dir in package.ancestors() {
             if dir != package && dir.join("package.json").is_file() {
                 let parent = manifest(dir)?;
-                if workspace(dir, &parent) { root = dir; data = parent; break; }
+                if workspace(dir, &parent) {
+                    root = dir;
+                    data = parent;
+                    break;
+                }
             }
-            if dir.join(".git").exists() || dir == package && (workspace(dir, &data) || LOCKS.iter().any(|(file,_)| dir.join(file).exists())) { break; }
+            if dir.join(".git").exists()
+                || dir == package
+                    && (workspace(dir, &data)
+                        || LOCKS.iter().any(|(file, _)| dir.join(file).exists()))
+            {
+                break;
+            }
         }
         let mut node = None;
         for dir in root.ancestors() {
             node = node_spec(dir, if dir == root { &data } else { &Value::Null })?;
-            if node.is_some() || dir.join(".git").exists() { break; }
+            if node.is_some() || dir.join(".git").exists() {
+                break;
+            }
         }
-        let node = node.or_else(|| data.pointer("/engines/node").and_then(Value::as_str).map(str::to_owned))
+        let node = node
+            .or_else(|| {
+                data.pointer("/engines/node")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| "lts/*".into());
-        Ok(Self { root: root.into(), package: package.into(), node,
-            manager: manager(root, &data, preferred)?, workspace: workspace(root, &data) })
+        Ok(Self {
+            root: root.into(),
+            package: package.into(),
+            node,
+            manager: manager(root, &data, preferred)?,
+            workspace: workspace(root, &data),
+        })
     }
 
     pub fn locked(&self) -> bool {
-        LOCKS.iter().any(|(file,_)| self.root.join(file).is_file())
+        LOCKS.iter().any(|(file, _)| self.root.join(file).is_file())
     }
 
     pub fn script(&self, name: &str) -> Result<()> {
@@ -113,29 +198,58 @@ impl Project {
     // Include all workspace manifests so switching branches cannot reuse the wrong install.
     pub fn stamp(&self, node: &str, manager: &str) -> Result<String> {
         let mut hash = Sha256::new();
+        hash.update(self.node.as_bytes());
+        hash.update([0]);
         let mut inputs = vec![self.root.join("package.json")];
         if self.workspace {
-            for entry in WalkDir::new(&self.root).sort_by_file_name().into_iter().filter_entry(|e| {
-                !matches!(e.file_name().to_str(), Some("node_modules" | ".git" | ".yarn" | "dist" | "target" | ".next"))
-            }) {
+            for entry in WalkDir::new(&self.root)
+                .sort_by_file_name()
+                .into_iter()
+                .filter_entry(|e| {
+                    !matches!(
+                        e.file_name().to_str(),
+                        Some("node_modules" | ".git" | ".yarn" | "dist" | "target" | ".next")
+                    )
+                })
+            {
                 let entry = entry?;
-                if entry.depth() > 1 && entry.file_name() == "package.json" { inputs.push(entry.into_path()); }
+                if entry.depth() > 1 && entry.file_name() == "package.json" {
+                    inputs.push(entry.into_path());
+                }
             }
         }
-        for name in LOCKS.iter().map(|&(name,_)| name).chain([".npmrc", ".yarnrc.yml", "pnpm-workspace.yaml", "bunfig.toml", ".pnpmfile.cjs"]) {
+        for name in LOCKS.iter().map(|&(name, _)| name).chain([
+            ".npmrc",
+            ".yarnrc.yml",
+            "pnpm-workspace.yaml",
+            "bunfig.toml",
+            ".pnpmfile.cjs",
+        ]) {
             let path = self.root.join(name);
-            if path.is_file() { inputs.push(path); }
+            if path.is_file() {
+                inputs.push(path);
+            }
         }
         for path in inputs {
-            let mut file = fs::File::open(&path).with_context(|| format!("reading {}", path.display()))?;
+            let mut file =
+                fs::File::open(&path).with_context(|| format!("reading {}", path.display()))?;
             hash.update(path.as_os_str().as_encoded_bytes());
             hash.update([0]);
             hash.update(file.metadata()?.len().to_le_bytes());
             io::copy(&mut file, &mut hash)?;
         }
-        for input in ["NODE_ENV", "npm_config_production", "npm_config_omit"] {
+        for input in [
+            "NODE_ENV",
+            "npm_config_production",
+            "npm_config_omit",
+            "YARN_NODE_LINKER",
+        ] {
             hash.update([0]);
-            hash.update(std::env::var_os(input).unwrap_or_default().as_encoded_bytes());
+            hash.update(
+                std::env::var_os(input)
+                    .unwrap_or_default()
+                    .as_encoded_bytes(),
+            );
         }
         Ok(format!("{node}:{manager}:{:x}", hash.finalize()))
     }
@@ -151,7 +265,10 @@ mod tests {
         let root = dir.path();
         let member = root.join("apps/demo");
         fs::create_dir_all(&member)?;
-        fs::write(root.join("package.json"), r#"{"workspaces":["apps/*"],"engines":{"node":">=18"}}"#)?;
+        fs::write(
+            root.join("package.json"),
+            r#"{"workspaces":["apps/*"],"engines":{"node":">=18"}}"#,
+        )?;
         fs::write(root.join(".nvmrc"), "22 # app\n")?;
         fs::write(root.join("pnpm-lock.yaml"), "")?;
         fs::write(member.join("package.json"), "{}")?;
@@ -161,7 +278,10 @@ mod tests {
         assert_eq!(p.node, "22");
         assert!(p.manager.starts_with("pnpm@"));
         let stamp = p.stamp("22", "pnpm")?;
-        fs::write(member.join("package.json"), r#"{"dependencies":{"foo":"1"}}"#)?;
+        fs::write(
+            member.join("package.json"),
+            r#"{"dependencies":{"foo":"1"}}"#,
+        )?;
         assert_ne!(stamp, p.stamp("22", "pnpm")?);
         Ok(())
     }
@@ -169,7 +289,10 @@ mod tests {
     #[test]
     fn conflicting_managers_are_not_silently_migrated() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        fs::write(dir.path().join("package.json"), r#"{"packageManager":"pnpm@10.0.0"}"#)?;
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"packageManager":"pnpm@10.0.0"}"#,
+        )?;
         fs::write(dir.path().join("package-lock.json"), "{}")?;
         assert!(Project::find(dir.path(), None).is_err());
         Ok(())

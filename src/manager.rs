@@ -1,7 +1,14 @@
 use crate::{node::Node, project::Project};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
-use std::{env, ffi::OsString, fs, os::unix::fs::symlink, path::{Path, PathBuf}, process::{Command, ExitStatus}};
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
+};
 
 pub fn check(status: ExitStatus, action: &str) -> Result<()> {
     ensure!(status.success(), "{action} failed ({status})");
@@ -11,15 +18,23 @@ pub fn check(status: ExitStatus, action: &str) -> Result<()> {
 pub fn command(home: &Path, node: &Node, bin: &Path, program: &str) -> Result<Command> {
     let mut cmd = Command::new(bin.join(program));
     let path = env::var_os("PATH").unwrap_or_default();
-    let path = env::join_paths([bin.to_path_buf(), node.bin.clone(), home.join("bin")].into_iter().chain(env::split_paths(&path)))?;
-    cmd.env("PATH", path).env("npm_config_cache", home.join("cache/npm"))
+    let path = env::join_paths(
+        [bin.to_path_buf(), node.bin.clone(), home.join("bin")]
+            .into_iter()
+            .chain(env::split_paths(&path)),
+    )?;
+    cmd.env("PATH", path)
+        .env("npm_config_cache", home.join("cache/npm"))
         .env("BUN_INSTALL_CACHE_DIR", home.join("cache/bun"))
-        .env("npm_config_audit", "false").env("npm_config_fund", "false");
+        .env("npm_config_audit", "false")
+        .env("npm_config_fund", "false");
     Ok(cmd)
 }
 
 fn verify(path: &Path, integrity: &str) -> Result<()> {
-    let (kind, expected) = integrity.split_once('.').context("invalid packageManager checksum")?;
+    let (kind, expected) = integrity
+        .split_once('.')
+        .context("invalid packageManager checksum")?;
     let bytes = fs::read(path)?;
     let actual = match kind {
         "sha224" => format!("{:x}", Sha224::digest(&bytes)),
@@ -33,9 +48,23 @@ fn verify(path: &Path, integrity: &str) -> Result<()> {
 }
 
 fn provision(home: &Path, node: &Node, name: &str, pin: &str) -> Result<PathBuf> {
-    let (version, integrity) = pin.split_once('+').map_or((pin, None), |(v, hash)| (v, Some(hash)));
-    ensure!(!version.is_empty() && version.len() < 80 && version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)) && version.starts_with(|c: char| c.is_ascii_digit()), "expected a numeric version, got {pin:?}");
-    let arch = match env::consts::ARCH { "x86_64" => "x64", "aarch64" => "arm64", arch => bail!("unsupported architecture: {arch}") };
+    let (version, integrity) = pin
+        .split_once('+')
+        .map_or((pin, None), |(v, hash)| (v, Some(hash)));
+    ensure!(
+        !version.is_empty()
+            && version.len() < 80
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+            && version.starts_with(|c: char| c.is_ascii_digit()),
+        "expected a numeric version, got {pin:?}"
+    );
+    let arch = match env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        arch => bail!("unsupported architecture: {arch}"),
+    };
     let package = match name {
         "npm" | "pnpm" => name.to_owned(),
         "yarn" if version.split('.').next() == Some("1") => "yarn".into(),
@@ -44,11 +73,17 @@ fn provision(home: &Path, node: &Node, name: &str, pin: &str) -> Result<PathBuf>
         "deno" => format!("@deno/linux-{arch}-glibc"),
         _ => bail!("unsupported tool: {name}"),
     };
-    let managers = home.join(if matches!(name, "bun" | "deno") { "runtimes" } else { "managers" });
+    let managers = home.join(if matches!(name, "bun" | "deno") {
+        "runtimes"
+    } else {
+        "managers"
+    });
     let key = format!("{name}-{version}-{:x}", Sha256::digest(pin));
     let dir = managers.join(key);
     let bin = dir.join("node_modules/.bin");
-    if bin.join(name).is_file() { return Ok(bin); }
+    if bin.join(name).is_file() {
+        return Ok(bin);
+    }
     fs::create_dir_all(&managers)?;
     let staging = tempfile::tempdir_in(&managers)?;
     let tmp = staging.path();
@@ -56,17 +91,34 @@ fn provision(home: &Path, node: &Node, name: &str, pin: &str) -> Result<PathBuf>
     eprintln!("nv: provisioning {source}");
     let mut npm = command(home, node, &node.bin, "npm")?;
     if let Some(hash) = integrity {
-        let pack = command(home, node, &node.bin, "npm")?.current_dir(tmp)
-            .args(["pack", "--ignore-scripts", "--silent", &source]).output()?;
-        ensure!(pack.status.success(), "npm pack {source}: {}", String::from_utf8_lossy(&pack.stderr));
+        let pack = command(home, node, &node.bin, "npm")?
+            .current_dir(tmp)
+            .args(["pack", "--ignore-scripts", "--loglevel=error", &source])
+            .output()?;
+        ensure!(
+            pack.status.success(),
+            "npm pack {source}: {}",
+            String::from_utf8_lossy(&pack.stderr)
+        );
         let archive = tmp.join(std::str::from_utf8(&pack.stdout)?.trim());
         verify(&archive, hash)?;
         npm.arg("install").arg(&archive);
     } else {
         npm.arg("install").arg(&source);
     }
-    let status = npm.current_dir(tmp).arg("--prefix").arg(tmp)
-        .args(["--ignore-scripts", "--no-save", "--no-package-lock", "--no-audit", "--no-fund", "--silent"]).status()?;
+    let status = npm
+        .current_dir(tmp)
+        .arg("--prefix")
+        .arg(tmp)
+        .args([
+            "--ignore-scripts",
+            "--no-save",
+            "--no-package-lock",
+            "--no-audit",
+            "--no-fund",
+            "--loglevel=error",
+        ])
+        .status()?;
     check(status, &format!("installing {source}"))?;
     let bins = tmp.join("node_modules/.bin");
     if matches!(name, "bun" | "deno") {
@@ -75,8 +127,21 @@ fn provision(home: &Path, node: &Node, name: &str, pin: &str) -> Result<PathBuf>
         symlink(format!("../{package}/{executable}"), bins.join(name))?;
     }
     ensure!(bins.join(name).is_file(), "{source} did not provide {name}");
+    let metadata: serde_json::Value = serde_json::from_slice(&fs::read(
+        tmp.join("node_modules").join(package).join("package.json"),
+    )?)?;
+    fs::write(
+        bins.join(".nv-version"),
+        metadata["version"]
+            .as_str()
+            .context("missing manager version")?,
+    )?;
     // Another project may be provisioning the same pinned executable concurrently.
-    if let Err(err) = fs::rename(tmp, &dir) && !bin.join(name).is_file() { return Err(err.into()); }
+    if let Err(err) = fs::rename(tmp, &dir)
+        && !bin.join(name).is_file()
+    {
+        return Err(err.into());
+    }
     Ok(bin)
 }
 
@@ -88,57 +153,121 @@ pub struct Manager {
 
 impl Manager {
     pub fn ensure(home: &Path, node: &Node, spec: &str) -> Result<Self> {
-        let (name, bin) = if spec == "npm" { ("npm", node.bin.clone()) } else {
+        let (name, bin) = if spec == "npm" {
+            ("npm", node.bin.clone())
+        } else {
             let (name, pin) = spec.split_once('@').context("expected manager@version")?;
             (name, provision(home, node, name, pin)?)
         };
-        let out = command(home, node, &bin, name)?.current_dir(home).arg("--version").output()
-            .with_context(|| format!("starting {spec}"))?;
-        ensure!(out.status.success(), "{name} --version: {}", String::from_utf8_lossy(&out.stderr));
-        let version = std::str::from_utf8(&out.stdout)?.trim();
-        Ok(Self { bin, name: name.into(), id: format!("{name}@{version}") })
+        // pnpm 12's npm wrapper is a shebang-less script until its lifecycle
+        // hooks run. Bootstrap disables hooks; use the shipped executable.
+        let native = bin.join(format!(
+            "../@pnpm/exe.linux-{}/",
+            match env::consts::ARCH {
+                "x86_64" => "x64",
+                "aarch64" => "arm64",
+                other => other,
+            }
+        ));
+        let version = if spec == "npm" {
+            let metadata: serde_json::Value = serde_json::from_slice(&fs::read(
+                bin.join("../lib/node_modules/npm/package.json"),
+            )?)?;
+            metadata["version"]
+                .as_str()
+                .context("missing bundled npm version")?
+                .to_owned()
+        } else {
+            fs::read_to_string(bin.join(".nv-version"))?
+        };
+        let bin = if name == "pnpm" && native.join("pnpm").is_file() {
+            native
+        } else {
+            bin
+        };
+        Ok(Self {
+            bin,
+            name: name.into(),
+            id: format!("{name}@{version}"),
+        })
     }
 
     pub fn cmd(&self, home: &Path, node: &Node, cwd: &Path) -> Result<Command> {
         let mut cmd = command(home, node, &self.bin, &self.name)?;
         cmd.current_dir(cwd);
         if self.name == "pnpm" {
-            cmd.env("pnpm_config_runtime", "false").env("pnpm_config_pm_on_fail", "ignore")
+            cmd.env("pnpm_config_runtime", "false")
+                .env("pnpm_config_pm_on_fail", "ignore")
                 .env("pnpm_config_verify_deps_before_run", "false")
                 .env("npm_config_manage_package_manager_versions", "false");
         }
         Ok(cmd)
     }
 
-    pub fn install(&self, home: &Path, node: &Node, project: &Project, rebuild: bool) -> Result<()> {
+    pub fn install(
+        &self,
+        home: &Path,
+        node: &Node,
+        project: &Project,
+        rebuild: bool,
+    ) -> Result<()> {
         let mut cmd = self.cmd(home, node, &project.root)?;
         let locked = project.locked();
         let existing = project.root.join("node_modules").try_exists()?;
-        eprintln!("nv: syncing {} with {} (Node {})", project.root.display(), self.id, node.version);
+        eprintln!(
+            "nv: syncing {} with {} (Node {})",
+            project.root.display(),
+            self.id,
+            node.version
+        );
         match self.name.as_str() {
-            "npm" if locked && !existing => { cmd.arg("ci"); }
-            "npm" => { cmd.arg("install"); }
+            "npm" if locked && !existing => {
+                cmd.arg("ci");
+            }
+            "npm" => {
+                cmd.arg("install");
+            }
             "yarn" if !self.id.starts_with("yarn@1.") => {
                 cmd.arg("install");
-                if locked { cmd.arg("--immutable"); }
+                if locked {
+                    cmd.arg("--immutable");
+                }
             }
             _ => {
                 cmd.arg("install");
-                if locked { cmd.arg("--frozen-lockfile"); }
-                if rebuild { cmd.arg("--force"); }
+                if locked {
+                    cmd.arg("--frozen-lockfile");
+                }
+                if rebuild {
+                    cmd.arg("--force");
+                }
             }
         }
         check(cmd.status()?, "dependency sync")?;
         if existing && rebuild && (self.name == "npm" || self.id.starts_with("yarn@4.")) {
-            check(self.cmd(home, node, &project.root)?.arg("rebuild").status()?, "native dependency rebuild")?;
+            check(
+                self.cmd(home, node, &project.root)?
+                    .arg("rebuild")
+                    .status()?,
+                "native dependency rebuild",
+            )?;
         }
         Ok(())
     }
 
-    pub fn run(&self, home: &Path, node: &Node, package: &Path, script: &str, args: &[OsString]) -> Result<ExitStatus> {
+    pub fn run(
+        &self,
+        home: &Path,
+        node: &Node,
+        package: &Path,
+        script: &str,
+        args: &[OsString],
+    ) -> Result<ExitStatus> {
         let mut cmd = self.cmd(home, node, package)?;
         cmd.args(["run", script]);
-        if self.name == "npm" && !args.is_empty() { cmd.arg("--"); }
+        if self.name == "npm" && !args.is_empty() {
+            cmd.arg("--");
+        }
         Ok(cmd.args(args).status()?)
     }
 }
