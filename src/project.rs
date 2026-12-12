@@ -23,6 +23,7 @@ pub struct Project {
     pub node: String,
     pub manager: String,
     members: Members,
+    local_specs: Vec<(String, String)>,
     pub scripts: Value,
 }
 
@@ -242,11 +243,18 @@ impl Project {
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "lts/*".into());
+        let manager = manager(root, data, preferred)?;
+        let local_specs = if manager == crate::native::NAME {
+            crate::native::local::specs(data)
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             root: root.into(),
             package: package.into(),
             node,
-            manager: manager(root, data, preferred)?,
+            manager,
+            local_specs,
             members,
             scripts: package_data
                 .get_mut("scripts")
@@ -304,6 +312,9 @@ impl Project {
             hash.update([0]);
             hash.update(file.metadata()?.len().to_le_bytes());
             io::copy(&mut file, &mut hash)?;
+        }
+        for (name, spec) in &self.local_specs {
+            crate::native::local::stamp(&mut hash, &self.root, name, spec);
         }
         for input in [
             "NODE_ENV",

@@ -68,7 +68,7 @@ where
         let mut additions = Vec::new();
         for (name, spec) in graph::dependencies(record, path.is_empty())? {
             if let Some((_, existing)) = graph::lookup(&packages, &path, name)
-                && graph::satisfies(spec, existing)?
+                && graph::matches(name, spec, existing)?
             {
                 continue;
             }
@@ -101,7 +101,7 @@ fn peer_constraints(packages: &Packages) -> Result<Peers> {
                 && !graph::parent(location).is_empty()
             {
                 ensure!(
-                    graph::satisfies(spec, host)?,
+                    graph::matches(name, spec, host)?,
                     "incompatible nested peer {name}@{spec} for {path}"
                 );
                 continue;
@@ -129,6 +129,7 @@ fn peer_constraints(packages: &Packages) -> Result<Peers> {
 }
 
 pub(super) fn solve(
+    dir: &Path,
     manifest: &Value,
     previous: &Packages,
     mut fetch: impl FnMut(&str) -> Result<Value>,
@@ -148,7 +149,15 @@ pub(super) fn solve(
             effective["dependencies"][name] = "*".into();
         }
         let mut packages = tree(&effective, |path, name, spec| {
-            let mut constraints = vec![graph::range(spec)?];
+            if spec.starts_with("file:") {
+                ensure!(
+                    path.is_empty(),
+                    "transitive file: dependencies are not allowed"
+                );
+                return super::local::record(dir, name, spec);
+            }
+            let (real, range) = graph::request(name, spec)?;
+            let mut constraints = vec![graph::range(range)?];
             if path.is_empty()
                 && let Some(ranges) = peers.get(name)
             {
@@ -156,7 +165,10 @@ pub(super) fn solve(
                     constraints.push(graph::range(peer)?);
                 }
             }
-            if let Some((_, locked)) = graph::lookup(previous, path, name) {
+            if let Some((_, locked)) = graph::lookup(previous, path, name)
+                && locked["link"] != true
+                && locked["name"].as_str().unwrap_or(name) == real
+            {
                 let version = Version::parse(graph::version(locked)?)?;
                 if constraints.iter().all(|r| r.satisfies(&version)) {
                     return Ok(locked.clone());
@@ -167,14 +179,17 @@ pub(super) fn solve(
             let record = match registry.entry(key) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    let selected =
-                        select(name, &constraints, &fetch(name)?).with_context(|| {
+                    let mut selected =
+                        select(real, &constraints, &fetch(real)?).with_context(|| {
                             let requested = std::iter::once(spec)
                                 .chain(ranges.into_iter().flatten().map(String::as_str))
                                 .collect::<Vec<_>>()
                                 .join(" and ");
                             format!("resolving {name} for {requested}")
                         })?;
+                    if real != name {
+                        selected["name"] = real.into();
+                    }
                     entry.insert(selected)
                 }
             };
@@ -190,8 +205,8 @@ pub(super) fn solve(
     }
 }
 
-pub fn update(manifest: &Value, previous: &Packages) -> Result<Packages> {
-    solve(manifest, previous, metadata)
+pub fn update(dir: &Path, manifest: &Value, previous: &Packages) -> Result<Packages> {
+    solve(dir, manifest, previous, metadata)
 }
 
 pub fn outdated(root: &Path) -> Result<ExitCode> {
@@ -201,8 +216,11 @@ pub fn outdated(root: &Path) -> Result<ExitCode> {
         let Some((_, record)) = graph::lookup(&lock.packages, "", name) else {
             continue;
         };
+        if record["link"] == true {
+            continue;
+        }
         let current = graph::version(record)?;
-        let data = metadata(name)?;
+        let data = metadata(record["name"].as_str().unwrap_or(name))?;
         let latest = data["dist-tags"]["latest"]
             .as_str()
             .context("missing latest tag")?;

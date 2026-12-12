@@ -1,5 +1,5 @@
 mod expanded;
-use super::{Packages, fetch, graph};
+use super::{Packages, fetch, graph, hooks::Plan, local};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
@@ -10,7 +10,8 @@ use std::{
     fs::{self, File},
     io::{self, Seek},
     os::unix::fs::{PermissionsExt, symlink},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
+    sync::Mutex,
 };
 
 pub fn url(name: &str, version: &str) -> String {
@@ -79,6 +80,15 @@ impl Artifact<'_> {
         if path.try_exists()? {
             return self.verified(File::open(path)?);
         }
+        let cached = home
+            .join("cache/npm/_cacache/content-v2")
+            .join(self.algorithm)
+            .join(&key[..2])
+            .join(&key[2..4])
+            .join(&key[4..]);
+        if cached.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return self.verified(File::open(cached)?);
+        }
         ensure!(!offline, "not cached for offline sync: {}", self.url);
         fs::create_dir_all(&store)?;
         let lock = File::options()
@@ -111,6 +121,11 @@ fn extract(file: File, dir: &Path) -> Result<Value> {
     for (i, entry) in archive.entries()?.enumerate() {
         let mut entry = entry?;
         ensure!(i < 100_000, "too many files in tarball");
+        let kind = entry.header().entry_type();
+        if kind.is_pax_global_extensions() {
+            ensure!(entry.size() <= 65536, "oversized global archive metadata");
+            continue;
+        }
         let raw = entry.path()?;
         // npm strips one directory; @types archives can use a versioned name.
         let mut parts = raw.components();
@@ -124,7 +139,6 @@ fn extract(file: File, dir: &Path) -> Result<Value> {
         let path = parts.as_path();
         ensure!(relative(path), "unsupported archive path {path:?}");
         let target = dir.join(path);
-        let kind = entry.header().entry_type();
         if kind.is_dir() {
             fs::create_dir_all(target)?;
             continue;
@@ -148,7 +162,6 @@ fn extract(file: File, dir: &Path) -> Result<Value> {
         "native build requires compatibility mode"
     );
     let manifest: Value = serde_json::from_slice(&fs::read(dir.join("package.json"))?)?;
-    graph::no_install_scripts(&manifest)?;
     Ok(manifest)
 }
 
@@ -187,48 +200,160 @@ fn executables(manifest: &Value, mut install: impl FnMut(&str, &Path) -> Result<
 
 pub fn materialize(
     home: &Path,
+    root: &Path,
     packages: &Packages,
     active: &BTreeSet<&str>,
     stage: &Path,
     offline: bool,
     hardlink: bool,
-) -> Result<()> {
+) -> Result<Plan> {
     fs::create_dir(stage.join("node_modules"))?;
     if active.is_empty() {
-        return Ok(());
+        return Ok(Plan::default());
     }
     let mode = expanded::Mode::select(home, stage, hardlink)?;
-    for &path in active {
+    let bins = Mutex::new(Vec::new());
+    let install = |path: &str| -> Result<Value> {
         let record = &packages[path];
         let name = graph::name(path)?;
-        let artifact = source(name, record)?;
+        if record["link"] == true {
+            let spec = format!(
+                "file:{}",
+                record["resolved"].as_str().context("missing link path")?
+            );
+            let target = local::target(root, &spec)?;
+            let dir = stage.join(path);
+            fs::create_dir_all(dir.parent().context("missing link parent")?)?;
+            symlink(&target, &dir)?;
+            let bytes = super::read(&target, super::MANIFEST)?;
+            ensure!(
+                record["manifestSha256"] == format!("{:x}", Sha256::digest(&bytes)),
+                "linked package changed: {name}"
+            );
+            let data: Value = serde_json::from_slice(&bytes)?;
+            collect_bins(&bins, stage, path, name, &data, false)?;
+            return Ok(Value::Null);
+        }
+        let real = record["name"].as_str().unwrap_or(name);
+        let artifact = source(real, record)?;
         let file = artifact.open(home, offline)?;
         let manifest = expanded::install(&artifact, file, home, &stage.join(path), mode)
             .with_context(|| format!("extracting {path}"))?;
         ensure!(
-            manifest["name"] == name && manifest["version"] == record["version"],
+            manifest["name"] == real && manifest["version"] == record["version"],
             "tarball identity mismatch for {path}"
         );
         for (dep, range) in graph::dependencies(&manifest, false)? {
             let (_, target) = graph::lookup(packages, path, dep)
                 .with_context(|| format!("undeclared {dep} in {path}"))?;
             ensure!(
-                graph::satisfies(range, target)?,
+                graph::matches(dep, range, target)?,
                 "tarball dependency mismatch: {dep}@{range}"
             );
         }
-        let parent = stage.join(path.strip_suffix(name).unwrap());
-        executables(&manifest, |alias, file| {
-            let target = parent.join(name).join(file);
-            ensure!(target.is_file(), "missing binary {target:?}");
-            if mode == expanded::Mode::Copy {
-                fs::set_permissions(target, fs::Permissions::from_mode(0o755))?;
+        collect_bins(
+            &bins,
+            stage,
+            path,
+            name,
+            &manifest,
+            mode == expanded::Mode::Copy,
+        )?;
+        Ok(manifest)
+    };
+    let mut builds = Plan::default();
+    if active.len() < 8 {
+        for &path in active {
+            builds.collect(path, &install(path)?)?;
+        }
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .min(8);
+        let queue = Mutex::new(Some(active.iter().copied()));
+        let collector = Mutex::new(&mut builds);
+        std::thread::scope(|scope| -> Result<()> {
+            let mut jobs = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                jobs.push(scope.spawn(|| -> Result<()> {
+                    loop {
+                        let Some(path) = queue.lock().unwrap().as_mut().and_then(Iterator::next)
+                        else {
+                            return Ok(());
+                        };
+                        let manifest = install(path).inspect_err(|_| {
+                            *queue.lock().unwrap() = None;
+                        })?;
+                        if manifest.get("scripts").is_some() {
+                            collector.lock().unwrap().collect(path, &manifest)?;
+                        }
+                    }
+                }));
             }
-            let folder = parent.join(".bin");
-            fs::create_dir_all(&folder)?;
-            symlink(Path::new("..").join(name).join(file), folder.join(alias))
-                .with_context(|| format!("conflicting executable {alias}"))
+            for job in jobs {
+                job.join().expect("package worker panicked")?;
+            }
+            Ok(())
         })?;
+    }
+    link_bins(stage, packages, bins.into_inner().unwrap())?;
+    Ok(builds)
+}
+
+struct Bin {
+    link: PathBuf,
+    source: PathBuf,
+    owner: String,
+}
+
+fn collect_bins(
+    bins: &Mutex<Vec<Bin>>,
+    stage: &Path,
+    path: &str,
+    name: &str,
+    manifest: &Value,
+    writable: bool,
+) -> Result<()> {
+    if manifest.get("bin").is_none() {
+        return Ok(());
+    }
+    let parent = stage.join(path.strip_suffix(name).unwrap());
+    executables(manifest, |alias, file| {
+        let target = parent.join(name).join(file);
+        ensure!(target.is_file(), "missing binary {target:?}");
+        if writable {
+            fs::set_permissions(target, fs::Permissions::from_mode(0o755))?;
+        }
+        bins.lock().unwrap().push(Bin {
+            link: parent.join(".bin").join(alias),
+            source: Path::new("..").join(name).join(file),
+            owner: path.to_owned(),
+        });
+        Ok(())
+    })
+}
+
+fn link_bins(stage: &Path, packages: &Packages, mut bins: Vec<Bin>) -> Result<()> {
+    bins.sort_unstable_by(|a, b| a.link.cmp(&b.link));
+    for group in bins.chunk_by(|a, b| a.link == b.link) {
+        let mut bin = &group[0];
+        if group.len() > 1 {
+            let parent = graph::parent(&bin.owner);
+            let direct = graph::dependencies(&packages[parent], parent.is_empty())?;
+            let mut owners = group
+                .iter()
+                .filter(|b| graph::name(&b.owner).is_ok_and(|name| direct.contains_key(name)));
+            let conflict = || {
+                format!(
+                    "conflicting executable {}",
+                    group[0].link.strip_prefix(stage).unwrap().display()
+                )
+            };
+            bin = owners.next().with_context(conflict)?;
+            ensure!(owners.next().is_none(), "{}", conflict());
+        }
+        fs::create_dir_all(bin.link.parent().unwrap())?;
+        symlink(&bin.source, &bin.link)?;
     }
     Ok(())
 }

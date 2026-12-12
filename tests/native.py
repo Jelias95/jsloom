@@ -21,19 +21,21 @@ class NativeTests(ProjectCase):
         self.env["HTTPS_PROXY"] = "http://127.0.0.1:1"
         self.env["NO_PROXY"] = ""
 
-    def fixture(self, *, extra=None, link=False):
+    def fixture(self, *, extra=None, link=False, scripts=None, pax=None):
         metadata = {
             "name": "@sample/tool",
             "version": "1.2.3",
             "bin": {"hello": "cli.cjs"},
         }
+        if scripts:
+            metadata["scripts"] = scripts
         files = {
             "package.json": json.dumps(metadata),
             "cli.cjs": "#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)))\n",
         }
         files.update(extra or {})
         stream = io.BytesIO()
-        with tarfile.open(fileobj=stream, mode="w:gz") as tar:
+        with tarfile.open(fileobj=stream, mode="w:gz", pax_headers=pax) as tar:
             for name, body in files.items():
                 entry = tarfile.TarInfo("tool v1.2/" + name)
                 data = body.encode()
@@ -65,6 +67,161 @@ class NativeTests(ProjectCase):
         )
         self.manifest.write_text(json.dumps({**root, "scripts": {"test": "hello"}}))
         return cached
+
+    def test_scoped_directory_link_tracks_source_and_manifest_drift(self):
+        target = self.base / "local lib"
+        target.mkdir()
+        manifest = target / "package.json"
+        data = {"name": "@sample/lib", "version": "1.0.0"}
+        manifest.write_text(json.dumps(data))
+        code = target / "index.js"
+        code.write_text("module.exports = 'first'")
+        self.nv("init", "--native")
+        self.nv("add", "../local lib")
+        installed = self.modules / "@sample/lib"
+        self.assertTrue(installed.is_symlink() and installed.samefile(target))
+        self.nv("doctor")
+        installed.unlink()
+        installed.symlink_to(self.base)
+        self.nv("doctor", code=1)
+        self.nv("sync", "--locked")
+        self.assertTrue(installed.samefile(target))
+        code.write_text("module.exports = 'second'")
+        self.assertEqual(
+            self.nv("node", "-p", "require('@sample/lib')").stdout.strip(), "second"
+        )
+        self.nv("export", "--manager", "npm")
+        self.assertEqual(
+            json.loads(self.source.read_text())["packages"]["node_modules/@sample/lib"],
+            {"link": True, "resolved": "../local lib"},
+        )
+        data["version"] = "1.0.1"
+        manifest.write_text(json.dumps(data))
+        self.nv("doctor", code=1)
+        before = self.lock.read_bytes()
+        self.nv("sync", "--locked", code=1)
+        self.assertEqual(before, self.lock.read_bytes())
+        self.nv("sync")
+        self.nv("sync", "--offline")
+        self.nv("remove", "@sample/lib")
+        self.assertFalse(installed.exists())
+        self.assertEqual(code.read_text(), "module.exports = 'second'")
+
+    def test_import_local_link_and_rollback_leave_original_target_intact(self):
+        lib = self.base / "lib"
+        lib.mkdir()
+        contents = {"name": "lib", "version": "1.2.3"}
+        (lib / "package.json").write_text(json.dumps(contents))
+        manifest = {"dependencies": {"lib": "file:../lib"}}
+        self.manifest.write_text(json.dumps(manifest))
+        packages = {
+            "": manifest,
+            "../lib": contents,
+            "node_modules/lib": {"link": True, "resolved": "../lib"},
+        }
+        self.source.write_text(json.dumps({"lockfileVersion": 3, "packages": packages}))
+        self.nv("migrate", "--verify")
+        self.nv("sync", "--offline")
+        self.assertTrue((self.modules / "lib").samefile(lib))
+        self.nv("migrate", "--rollback")
+        self.assertFalse(self.lock.exists())
+        self.assertEqual(json.loads((lib / "package.json").read_text()), contents)
+
+    def test_local_link_cannot_redirect_installer_into_other_tree(self):
+        target = self.base / "lib"
+        target.mkdir()
+        (target / "package.json").write_text('{"name":"local","version":"1.0.0"}')
+        (self.app / "redirect").symlink_to(target)
+        self.nv("init", "--native")
+        self.nv("add", "./redirect", code=1)
+        self.nv("add", "../lib")
+        lock = json.loads(self.lock.read_text())
+        lock["packages"]["node_modules/local/node_modules/injected"] = {
+            "version": "1.0.0"
+        }
+        self.lock.write_text(json.dumps(lock))
+        self.assertIn(
+            "inside a linked package", self.nv("sync", "--locked", code=1).stderr
+        )
+        self.assertFalse((target / "node_modules").exists())
+
+    def test_build_approval_is_exact_one_shot_and_checks_archive(self):
+        marker = self.base / "ran"
+        self.env["RESULT"] = str(marker)
+        self.fixture(
+            scripts={
+                event: 'echo "$npm_package_name:$npm_lifecycle_event" >> "$RESULT"'
+                for event in ("preinstall", "install", "postinstall")
+            },
+            pax={"comment": "git archive"},
+        )
+        report = json.loads(self.nv("migrate", "--verify", "--json").stdout)
+        self.assertEqual(report["requires_build"], ["@sample/tool@1.2.3"])
+        allow = ["--allow-build", "@sample/tool@1.2.3"]
+        for flags in (
+            [],
+            ["--allow-build", "@sample/tool@1.2.2"],
+            ["--offline", *allow],
+            ["--hardlink", *allow],
+        ):
+            self.nv("sync", *flags, code=1)
+        self.assertFalse(marker.exists())
+        self.nv("sync", "--locked", *allow)
+        self.nv("sync", code=1)
+        self.assertEqual(
+            marker.read_text().splitlines(),
+            [
+                "@sample/tool:preinstall",
+                "@sample/tool:install",
+                "@sample/tool:postinstall",
+            ],
+        )
+        self.assertEqual(self.nv("exec", "--no-sync", "hello").stdout.strip(), "[]")
+
+    def test_root_script_requires_approval_and_rolls_back_on_failure(self):
+        self.fixture()
+        data = json.loads(self.manifest.read_text())
+        data["scripts"]["postinstall"] = "hello > built && test ! -f fail"
+        self.manifest.write_text(json.dumps(data))
+        self.nv("migrate", "--verify")
+        self.nv("sync", code=1)
+        self.assertFalse((self.app / "built").exists())
+        self.nv("sync", "--allow-build", "root")
+        self.assertEqual((self.app / "built").read_text().strip(), "[]")
+        old = self.modules.stat().st_ino
+        (self.app / "fail").touch()
+        self.nv("sync", "--allow-build", "root", code=1)
+        self.assertEqual(self.modules.stat().st_ino, old)
+        self.nv("doctor")
+
+    def test_alias_build_approval_uses_actual_name_and_cached_bytes(self):
+        cached = self.fixture(scripts={"install": "echo ok > built"})
+        key = cached.stem
+        entry = (
+            self.home
+            / "cache/npm/_cacache/content-v2/sha512"
+            / key[:2]
+            / key[2:4]
+            / key[4:]
+        )
+        entry.parent.mkdir(parents=True)
+        cached.rename(entry)
+        lock = json.loads(self.source.read_text())
+        root = {"dependencies": {"cli": "npm:@sample/tool@^1"}}
+        lock["packages"][""] = root
+        tool = lock["packages"].pop("node_modules/@sample/tool")
+        lock["packages"]["node_modules/cli"] = {**tool, "name": "@sample/tool"}
+        self.manifest.write_text(json.dumps(root))
+        self.source.write_text(json.dumps(lock))
+        self.nv("migrate", "--verify")
+        self.nv("sync", "--allow-build", "cli@1.2.3", code=1)
+        self.nv("sync", "--allow-build", "@sample/tool@1.2.3")
+        self.assertEqual((self.modules / "cli/built").read_text().strip(), "ok")
+        entry.write_bytes(b"damaged")
+        self.assertIn(
+            "integrity",
+            self.nv("sync", "--allow-build", "@sample/tool@1.2.3", code=1).stderr,
+        )
 
     def test_preview_migrate_launch_sleep_restore_and_rollback(self):
         cache = self.fixture()

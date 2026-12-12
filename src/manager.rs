@@ -225,8 +225,10 @@ impl Manager {
     pub fn edit(&self, home: &Path, node: &Node, project: &Project, action: &Action) -> Result<()> {
         let npm = self.name == "npm";
         let (verb, packages, dev) = match action {
-            Action::Add { packages, dev } => (if npm { "install" } else { "add" }, packages, *dev),
-            Action::Remove { packages } => {
+            Action::Add { packages, dev, .. } => {
+                (if npm { "install" } else { "add" }, packages, *dev)
+            }
+            Action::Remove { packages, .. } => {
                 (if npm { "uninstall" } else { "remove" }, packages, false)
             }
             _ => unreachable!(),

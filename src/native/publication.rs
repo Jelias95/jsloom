@@ -150,6 +150,7 @@ pub(super) fn publish(
     temp: TempDir,
     files: &[&str],
     db: &Registry,
+    before_commit: impl FnOnce() -> Result<()>,
     record: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let journal = Journal::prepare(root, temp, files, db)?;
@@ -157,6 +158,7 @@ pub(super) fn publish(
         .changes
         .iter()
         .try_for_each(|change| change.apply(&journal.stage, root))
+        .and_then(|()| before_commit())
         .and_then(|()| db.finish_publication(root, record));
     if let Err(error) = result {
         journal.rollback(root, db).with_context(|| {

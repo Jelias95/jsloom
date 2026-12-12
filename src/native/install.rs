@@ -3,9 +3,10 @@ use crate::{cli::Action, project::Project, registry::Registry};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{fs, path::Path};
-fn edit(data: &mut Value, action: &Action) -> Result<bool> {
+
+fn edit(root: &Path, data: &mut Value, action: &Action) -> Result<bool> {
     let (items, section) = match action {
-        Action::Add { dev, packages } => (
+        Action::Add { dev, packages, .. } => (
             packages,
             Some(if *dev {
                 "devDependencies"
@@ -13,14 +14,26 @@ fn edit(data: &mut Value, action: &Action) -> Result<bool> {
                 "dependencies"
             }),
         ),
-        Action::Remove { packages } => (packages, None),
+        Action::Remove { packages, .. } => (packages, None),
         _ => return Ok(false),
     };
     for item in items {
-        let (name, spec) = item
-            .rsplit_once('@')
-            .filter(|(n, _)| !n.is_empty())
-            .unwrap_or((item, "*"));
+        let local;
+        let (name, spec) = if section.is_some()
+            && (item.starts_with("file:") || item.starts_with("./") || item.starts_with("../"))
+        {
+            local = super::local::add_spec(root, item)?;
+            (local.0.as_str(), local.1.as_str())
+        } else if let Some((name, _)) = item
+            .split_once("@npm:")
+            .or_else(|| item.split_once("@file:"))
+        {
+            (name, &item[name.len() + 1..])
+        } else {
+            item.rsplit_once('@')
+                .filter(|(n, _)| !n.is_empty())
+                .unwrap_or((item, "*"))
+        };
         ensure!(
             graph::valid_name(name) && !spec.is_empty(),
             "expected package[@range], got {item:?}"
@@ -47,6 +60,7 @@ pub(super) fn unmanaged(root: &Path, db: &Registry) -> Result<bool> {
 
 pub fn sync(
     home: &Path,
+    node: &crate::node::Node,
     project: &Project,
     action: &Action,
     db: &Registry,
@@ -58,13 +72,15 @@ pub fn sync(
     let mut lock = read_lock(root)?;
     let previous = lock.packages.get("").context("missing root record")?;
     graph::dependencies(&data, true)?;
-    let changed = edit(&mut data, action)?;
+    let changed = edit(root, &mut data, action)?;
     let resolve = changed || !graph::same_inputs(&data, previous);
+    let mut relock = resolve;
     let (locked, offline, hardlink) = match action {
         Action::Sync {
             locked,
             offline,
             hardlink,
+            ..
         } => (*locked || *offline, *offline, *hardlink),
         _ => (false, false, false),
     };
@@ -74,8 +90,8 @@ pub fn sync(
     );
     if resolve {
         graph::validate(previous, &lock.packages)?;
-        lock.packages = resolve::update(&data, &lock.packages)?;
-        if let Action::Add { packages, dev } = action {
+        lock.packages = resolve::update(root, &data, &lock.packages)?;
+        if let Action::Add { packages, dev, .. } = action {
             let group = if *dev {
                 "devDependencies"
             } else {
@@ -87,6 +103,29 @@ pub fn sync(
                 let spec = Value::String(format!("^{}", graph::version(record)?));
                 data[group][name] = spec.clone();
                 lock.packages.get_mut("").context("missing lock root")?[group][name] = spec;
+            }
+        }
+    } else {
+        for (name, spec) in graph::dependencies(&data, true)? {
+            if spec.starts_with("file:") {
+                let entry = super::local::record(root, name, spec)?;
+                let locked_entry = lock
+                    .packages
+                    .get_mut(&graph::child("", name))
+                    .context("missing local link")?;
+                if entry != *locked_entry {
+                    ensure!(
+                        !locked,
+                        "local manifest changed for {name}; run nv sync without --locked"
+                    );
+                    ensure!(
+                        locked_entry["link"] == true
+                            && locked_entry["resolved"] == entry["resolved"],
+                        "local link mismatch for {name}"
+                    );
+                    *locked_entry = entry;
+                    relock = true;
+                }
             }
         }
     }
@@ -108,7 +147,18 @@ pub fn sync(
         .prefix(".nv-stage-")
         .tempdir_in(root)?;
     let stage = temp.path();
-    store::materialize(home, &lock.packages, &active, stage, offline, hardlink)?;
+    let mut builds = store::materialize(
+        home,
+        root,
+        &lock.packages,
+        &active,
+        stage,
+        offline,
+        hardlink,
+    )?;
+    builds.collect("", &data)?;
+    builds.authorize(action.builds(), hardlink, offline)?;
+    builds.dependencies(home, node, root, stage, &lock.packages, &active)?;
     let mut files = Vec::new();
     ensure!(
         project.stamp("", NAME)? == original,
@@ -119,7 +169,7 @@ pub fn sync(
         fs::write(stage.join(MANIFEST), encode(&data)?)?;
         files.push(MANIFEST);
     }
-    if resolve {
+    if relock {
         fs::write(stage.join(LOCK), encode(&lock)?)?;
         files.push(LOCK);
     }
@@ -130,5 +180,12 @@ pub fn sync(
         )?;
     }
     files.push("node_modules");
-    super::publication::publish(root, temp, &files, db, record)
+    super::publication::publish(
+        root,
+        temp,
+        &files,
+        db,
+        || builds.root(home, node, root, &data),
+        record,
+    )
 }

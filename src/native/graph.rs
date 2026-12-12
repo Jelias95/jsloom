@@ -77,7 +77,6 @@ pub fn root_record(manifest: &Value) -> Result<Value> {
             "native mode cannot preserve {field}; use compatibility mode"
         );
     }
-    no_install_scripts(manifest)?;
     let mut record = Map::new();
     for key in GROUPS.into_iter().chain([
         PEERS,
@@ -93,16 +92,6 @@ pub fn root_record(manifest: &Value) -> Result<Value> {
         }
     }
     Ok(Value::Object(record))
-}
-
-pub fn no_install_scripts(manifest: &Value) -> Result<()> {
-    for event in ["preinstall", "install", "postinstall"] {
-        ensure!(
-            manifest["scripts"].get(event).is_none(),
-            "{event} hook requires compatibility mode"
-        );
-    }
-    Ok(())
 }
 
 pub fn dependencies(record: &Value, root: bool) -> Result<BTreeMap<&str, &str>> {
@@ -135,7 +124,32 @@ pub fn range(spec: &str) -> Result<node_semver::Range> {
     Ok(node_semver::Range::parse(spec)?)
 }
 
+pub(super) fn request<'a>(name: &'a str, spec: &'a str) -> Result<(&'a str, &'a str)> {
+    let Some(alias) = spec.strip_prefix("npm:") else {
+        return Ok((name, spec));
+    };
+    let (real, range) = alias
+        .rsplit_once('@')
+        .context("expected npm:package@range")?;
+    ensure!(
+        valid_name(real) && !range.is_empty(),
+        "invalid npm alias {spec}"
+    );
+    Ok((real, range))
+}
+
+pub(super) fn matches(name: &str, spec: &str, record: &Value) -> Result<bool> {
+    let (real, range) = request(name, spec)?;
+    if real != record["name"].as_str().unwrap_or(name) {
+        return Ok(false);
+    }
+    satisfies(range, record)
+}
+
 pub fn satisfies(spec: &str, record: &Value) -> Result<bool> {
+    if let Some(relative) = spec.strip_prefix("file:") {
+        return Ok(record["link"] == true && record["resolved"] == relative);
+    }
     Ok(range(spec)?.satisfies(&node_semver::Version::parse(version(record)?)?))
 }
 
@@ -194,6 +208,7 @@ pub fn validate<'a>(manifest: &Value, packages: &'a Packages) -> Result<BTreeSet
         locked.is_object() && same_inputs(&root, locked),
         "dependencies out of sync with lockfile; update it before migration"
     );
+    let direct = dependencies(&root, true)?;
     for (path, record) in packages.iter().filter(|(p, _)| !p.is_empty()) {
         let package = name(path)?;
         let dir = parent(path);
@@ -202,16 +217,26 @@ pub fn validate<'a>(manifest: &Value, packages: &'a Packages) -> Result<BTreeSet
             "invalid package path {path:?}"
         );
         ensure!(
-            record.get("name").is_none_or(|n| n == package)
-                && record["link"] != true
-                && record["inBundle"] != true,
-            "unsupported alias, link or bundle: {path}"
+            packages[dir]["link"] != true,
+            "cannot install inside a linked package"
         );
+        if record["link"] == true {
+            ensure!(
+                dir.is_empty()
+                    && record["name"] == package
+                    && direct.get(package).is_some_and(|spec| spec
+                        .strip_prefix("file:")
+                        .is_some_and(|path| record["resolved"] == path)),
+                "unmatched local link: {path}"
+            );
+            continue;
+        }
+        let real = record["name"].as_str().unwrap_or(package);
         ensure!(
-            record["hasInstallScript"] != true,
-            "{package} has an install hook; keep using its original manager"
+            valid_name(real) && record["inBundle"] != true,
+            "invalid package name or bundle: {path}"
         );
-        store::source(package, record).with_context(|| format!("invalid artifact for {path}"))?;
+        store::source(real, record).with_context(|| format!("invalid artifact for {path}"))?;
     }
     let mut active = BTreeSet::new();
     let mut reachable = BTreeSet::new();
@@ -243,17 +268,21 @@ pub fn validate<'a>(manifest: &Value, packages: &'a Packages) -> Result<BTreeSet
                 if let Some(existing) = edges.insert(key, spec) {
                     let (_, target) =
                         lookup(packages, path, key).context("missing peer dependency")?;
-                    ensure!(satisfies(existing, target)?, "peer conflict for {key}");
+                    ensure!(matches(key, existing, target)?, "peer conflict for {key}");
                 }
             }
         }
         for (dep, spec) in edges {
+            ensure!(
+                path.is_empty() || !spec.starts_with("file:"),
+                "transitive file: dependency {dep} is not allowed"
+            );
             let Some((next, target)) = lookup(packages, path, dep) else {
                 bail!("missing {dep}@{spec} required by {path:?}")
             };
             let actual = version(target)?;
             ensure!(
-                satisfies(spec, target)?,
+                matches(dep, spec, target)?,
                 "{dep}@{actual} does not satisfy {spec} for {path:?}"
             );
             let enabled = live && supported(target)?;

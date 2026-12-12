@@ -102,10 +102,15 @@ pub fn execute(
     } else {
         db.require_idle(root)?;
     }
+    ensure!(
+        action.builds().is_empty() || project.manager == native::NAME,
+        "--allow-build requires native mode"
+    );
     if let Action::Sync {
         locked,
         offline,
         hardlink,
+        ..
     } = action
     {
         ensure!(
@@ -130,6 +135,15 @@ pub fn execute(
         );
         guard.exclusive(root)?;
         let record = || {
+            let updated;
+            let project = if project.manager == native::NAME
+                && matches!(action, Action::Add { .. } | Action::Remove { .. })
+            {
+                updated = Project::find(&project.package, None)?;
+                &updated
+            } else {
+                project
+            };
             db.record(
                 root,
                 &node.version,
@@ -138,7 +152,7 @@ pub fn execute(
             )
         };
         match &backend {
-            Backend::Native => native::sync(home, project, action, &db, record)?,
+            Backend::Native => native::sync(home, &node, project, action, &db, record)?,
             Backend::Compatibility(manager) => {
                 let previous = db.stamp(root)?;
                 db.invalidate(root)?;

@@ -1,5 +1,7 @@
 mod graph;
+mod hooks;
 mod install;
+pub(crate) mod local;
 mod migrate;
 mod pnpm;
 mod publication;
@@ -154,7 +156,7 @@ pub fn init(root: &Path, data: &Value) -> Result<()> {
     let lock = Lock {
         format: 1,
         origin: None,
-        packages: resolve::update(data, &Packages::new())?,
+        packages: resolve::update(root, data, &Packages::new())?,
     };
     let path = root.join(LOCK);
     write_new(&path, &encode(&lock)?)?;

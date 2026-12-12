@@ -106,7 +106,11 @@ fn import(root: &Path, manifest: &Value) -> Result<Lock> {
     );
     let bytes = read(root, source)?;
     let packages = match source {
-        "package-lock.json" | "npm-shrinkwrap.json" => npm(&bytes)?,
+        "package-lock.json" | "npm-shrinkwrap.json" => {
+            let mut packages = npm(&bytes)?;
+            super::local::import(root, manifest, &mut packages)?;
+            packages
+        }
         "pnpm-lock.yaml" => pnpm::import(&bytes, manifest)?,
         "bun.lock" => bun(&bytes)?,
         "yarn.lock" => super::yarn::import(&bytes, manifest)?,
@@ -144,10 +148,12 @@ pub fn migrate(
     let original = import(root, &manifest)?;
     let origin = original.origin.as_ref().unwrap();
     let active = graph::validate(&manifest, &original.packages)?;
+    let mut builds = super::hooks::Plan::default();
     if let Some(home) = verify_home {
         let stage = tempfile::tempdir()?;
-        super::store::materialize(
+        builds = super::store::materialize(
             home,
+            root,
             &original.packages,
             &active,
             stage.path(),
@@ -159,6 +165,24 @@ pub fn migrate(
                 && format!("{:x}", Sha256::digest(read(root, &origin.file)?)) == origin.sha256,
             "migration inputs changed during verification"
         );
+    }
+    builds.collect("", &manifest)?;
+    let mut required = builds
+        .required()
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+    if verify_home.is_none() {
+        for &path in &active {
+            let package = &original.packages[path];
+            if package["hasInstallScript"] == true {
+                required.insert(format!(
+                    "{}@{}",
+                    package["name"].as_str().unwrap_or(graph::name(path)?),
+                    graph::version(package)?
+                ));
+            }
+        }
     }
     let move_modules = !rollback && super::install::unmanaged(root, db)?;
     let (from, to) = if rollback {
@@ -180,7 +204,7 @@ pub fn migrate(
     let count = original.packages.len() - 1;
     if machine {
         crate::json(
-            &json!({"root":root,"dry_run":dry_run,"from":from,"to":to,"packages":count,"active_packages":active.len(),"verified":verify_home.is_some(),"source_sha256":origin.sha256,"move_node_modules":move_modules}),
+            &json!({"root":root,"dry_run":dry_run,"from":from,"to":to,"packages":count,"active_packages":active.len(),"verified":verify_home.is_some(),"source_sha256":origin.sha256,"move_node_modules":move_modules,"requires_build":required}),
         )?;
     } else {
         println!(
@@ -198,6 +222,12 @@ pub fn migrate(
                 active.len()
             );
         }
+        if !rollback && !required.is_empty() {
+            println!(
+                "Review install scripts before syncing: {}",
+                required.into_iter().collect::<Vec<_>>().join(", ")
+            );
+        }
         if move_modules {
             println!(
                 "Move unmanaged node_modules aside before native sync; nv will not replace it."
@@ -208,7 +238,21 @@ pub fn migrate(
 }
 
 pub fn export(root: &Path, manager: &str, dry_run: bool, destination: &Path) -> Result<()> {
-    let lock = load(root)?;
+    let mut lock = load(root)?;
+    let count = lock.packages.len() - 1;
+    if manager != "npm" {
+        for (path, record) in lock.packages.iter().filter(|(path, _)| !path.is_empty()) {
+            let name = graph::name(path)?;
+            ensure!(
+                record["name"].as_str().unwrap_or(name) == name,
+                "npm aliases require npm export"
+            );
+        }
+    }
+    if lock.packages.values().any(|v| v["link"] == true) {
+        ensure!(manager == "npm", "local links require npm export");
+        super::local::export(root, &mut lock.packages)?;
+    }
     let (file, bytes) = match manager {
         "npm" => (
             "package-lock.json",
@@ -231,7 +275,7 @@ pub fn export(root: &Path, manager: &str, dry_run: bool, destination: &Path) -> 
     println!(
         "{} {file} ({} packages)",
         if dry_run { "Would write" } else { "Wrote" },
-        lock.packages.len() - 1
+        count
     );
     Ok(())
 }

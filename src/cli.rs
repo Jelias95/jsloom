@@ -88,6 +88,9 @@ pub enum Action {
         /// Native: share read-only files on one filesystem. Never chmod them.
         #[arg(long)]
         hardlink: bool,
+        /// Trust lifecycle scripts for this exact package@version or root, once.
+        #[arg(long, value_name = "PACKAGE@VERSION|root")]
+        allow_build: Vec<String>,
     },
     /// List scripts, or sync when necessary and run a package script.
     Run {
@@ -116,11 +119,17 @@ pub enum Action {
     Add {
         #[arg(short = 'D', long)]
         dev: bool,
+        /// Trust lifecycle scripts for this exact package@version or root, once.
+        #[arg(long, value_name = "PACKAGE@VERSION|root")]
+        allow_build: Vec<String>,
         #[arg(required = true)]
         packages: Vec<String>,
     },
     /// Remove dependencies through the project's package manager.
     Remove {
+        /// Trust lifecycle scripts for this exact package@version or root, once.
+        #[arg(long, value_name = "PACKAGE@VERSION|root")]
+        allow_build: Vec<String>,
         #[arg(required = true)]
         packages: Vec<String>,
     },
@@ -184,4 +193,15 @@ fn days(s: &str) -> Result<u64, String> {
         .ok()
         .filter(|n| *n <= 365000)
         .ok_or_else(|| "expected days, e.g. 90d".into())
+}
+
+impl Action {
+    pub fn builds(&self) -> &[String] {
+        match self {
+            Self::Sync { allow_build, .. }
+            | Self::Add { allow_build, .. }
+            | Self::Remove { allow_build, .. } => allow_build,
+            _ => &[],
+        }
+    }
 }
