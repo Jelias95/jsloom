@@ -1,10 +1,3 @@
-//! Read-only discovery of Node.js installations owned by fnm, nvm or the
-//! system. Everything here is borrowed in place: nothing is written, aliased
-//! or executed, and only fixed roots (never `PATH`, shims or repositories) are
-//! inspected. A candidate is accepted only when it carries an official
-//! `include/node/node_version.h` and a bundled npm exactly where
-//! [`crate::manager::Manager::ensure`] reads it.
-
 use super::{Node, Spec, accepts};
 use node_semver::Version;
 use serde_json::Value as Json;
@@ -15,16 +8,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// A malicious or broken root cannot make one resolve walk forever.
 const MAX_LABELS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Layout {
-    /// `<root>/node-versions/v<version>/installation`
     Fnm,
-    /// `<root>/versions/node/v<version>`
     Nvm,
-    /// `<root>` itself
     System,
 }
 
@@ -34,7 +23,6 @@ struct Found {
     lts: Option<String>,
 }
 
-/// `NV_MANAGED_ONLY=1` forces an nv-owned install.
 pub(super) fn disabled() -> bool {
     env::var_os("NV_MANAGED_ONLY").is_some_and(|value| value.as_encoded_bytes() == b"1")
 }
@@ -84,7 +72,6 @@ fn roots() -> Vec<(PathBuf, Layout)> {
     )
 }
 
-/// Highest external release matching `spec`, if borrowing is allowed.
 pub(super) fn resolve(spec: &Spec) -> Option<Node> {
     resolve_in(&roots(), spec)
 }
@@ -103,7 +90,6 @@ fn prefixes(root: &Path, layout: Layout) -> Vec<PathBuf> {
             entries
                 .take(MAX_LABELS)
                 .flatten()
-                // A symlinked label would reach outside the owned root.
                 .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
                 .map(|entry| match layout {
                     Layout::Fnm => entry.path().join("installation"),
@@ -118,7 +104,6 @@ fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// Reads a small regular file; FIFOs, devices and oversized files are refused.
 fn read_small(path: &Path) -> Option<Vec<u8>> {
     let meta = fs::metadata(path).ok()?;
     (meta.is_file() && meta.len() <= 64 * 1024).then(|| fs::read(path).ok())?
@@ -135,7 +120,6 @@ fn inspect(prefix: &Path, layout: Layout) -> Option<Found> {
     if !executable(&prefix.join("bin/node")) || !executable(&prefix.join("bin/npm")) {
         return None;
     }
-    // The bundled npm that Manager::ensure reads for `npm`.
     let npm: Json = serde_json::from_slice(&read_small(
         &prefix.join("lib/node_modules/npm/package.json"),
     )?)
@@ -148,7 +132,6 @@ fn inspect(prefix: &Path, layout: Layout) -> Option<Found> {
     {
         return None;
     }
-    // Official installation metadata, including the LTS codename.
     let header = read_small(&prefix.join("include/node/node_version.h"))?;
     let (version, lts) = parse_header(&String::from_utf8(header).ok()?)?;
     Some(Found {
@@ -206,7 +189,6 @@ fn resolve_in(roots: &[(PathBuf, Layout)], spec: &Spec) -> Option<Node> {
             if !accepts(spec, &found.version, found.lts.as_deref()) {
                 continue;
             }
-            // Strictly greater keeps the earlier root on a tie.
             if best
                 .as_ref()
                 .is_none_or(|known| found.version > known.version)
@@ -231,7 +213,6 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// Build one official-looking installation at `prefix`.
     fn fake(prefix: &Path, version: &str, lts: Option<&str>) {
         let mut parts = version.split('.');
         let major = parts.next().unwrap();

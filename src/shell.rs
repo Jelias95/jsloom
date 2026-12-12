@@ -14,7 +14,6 @@ pub fn invoked_as() -> Option<&'static str> {
     NAMES.iter().copied().find(|name| file == *name)
 }
 
-// Only emit a quoted PATH assignment. No shell profile, prompt or cd hook is modified.
 pub fn env_script(home: &Path, off: bool) -> Result<()> {
     let shims = home.join("shims");
     if !off {

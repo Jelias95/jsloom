@@ -1,16 +1,3 @@
-//! Managed Node.js runtimes.
-//!
-//! Runtimes live in `<home>/runtimes/node/<version>` and are only installed
-//! from official `nodejs.org` archives whose SHA-256 is checked against
-//! `SHASUMS256.txt`. A release is unpacked into a temporary directory inside
-//! `<home>/runtimes` and published with a single `rename`, so a partially
-//! written install is never visible. Downloads are serialised with a file
-//! lock; reuse never takes it, so a warm call touches only local files.
-//!
-//! [`ensure`] may instead borrow a compatible fnm, nvm or system install in
-//! place (see [`external`]); [`ensure_managed`] and `NV_MANAGED_ONLY=1`
-//! always return an nv-owned runtime.
-
 mod external;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -25,37 +12,29 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// The cached release index is refetched once it is older than this.
 const INDEX_TTL: Duration = Duration::from_secs(60 * 60);
 const INDEX_URL: &str = "https://nodejs.org/dist/index.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
-    /// Absolute directory holding `node` and `npm`.
     pub bin: PathBuf,
-    /// Exact version without the leading `v`.
     pub version: String,
 }
 
 #[derive(Clone, Debug)]
 enum Spec {
-    /// Newest stable release (`node`, `stable`, `*`).
     Latest,
-    /// Newest LTS, optionally narrowed to a codename (`lts/jod`).
     Lts(Option<String>),
-    /// A semver range; partial versions and `v` prefixes included.
     Range(Range),
 }
 
 struct Entry {
     version: Version,
     lts: Option<String>,
-    /// Release tarball platforms; empty for locally installed runtimes.
     files: Vec<String>,
 }
 
 impl Entry {
-    /// Prereleases are never installed, even when requested explicitly.
     fn stable(&self) -> bool {
         !self.version.is_prerelease()
     }
@@ -108,12 +87,15 @@ fn parse_spec(input: &str) -> Result<Spec> {
 /// `node-semver` parses loosely and silently drops unknown tokens, so `1.2.3
 /// junk` would otherwise become `1.2.3`. Accept only partial versions,
 /// operators, caret/tilde ranges, hyphen ranges and `||` alternatives.
-fn validate_range(spec: &str) -> Result<()> {
+pub(crate) fn validate_range(spec: &str) -> Result<()> {
     let mut needs_version = false;
     let mut ends_with_version = false;
     for token in spec.split_whitespace() {
         if token == "||" {
-            ensure!(!needs_version, "dangling range operator");
+            ensure!(
+                ends_with_version && !needs_version,
+                "dangling range operator"
+            );
             needs_version = false;
             ends_with_version = false;
             continue;
@@ -163,8 +145,6 @@ fn validate_range(spec: &str) -> Result<()> {
     Ok(())
 }
 
-/// One dotted partial version: optional `v`, 1-3 components of digits/`x`/`X`/`*`
-/// and an optional qualifier once all three components are present.
 fn partial_ok(token: &str) -> bool {
     let token = token.strip_prefix(['v', 'V']).unwrap_or(token);
     let core_end = token.find(['-', '+']).unwrap_or(token.len());
@@ -287,7 +267,6 @@ fn curl(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Fetches the release index and refreshes the cache.
 fn fetch_index(home: &Path) -> Result<Vec<Entry>> {
     let dir = home.join("cache/node");
     fs::create_dir_all(&dir)?;
@@ -301,8 +280,6 @@ fn fetch_index(home: &Path) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-/// Release index: the cache while fresh, otherwise a download that falls back
-/// to the cache when offline.
 fn index(home: &Path) -> Result<Vec<Entry>> {
     let load = || {
         fs::read(cache_path(home))
@@ -321,8 +298,6 @@ fn index(home: &Path) -> Result<Vec<Entry>> {
     }
 }
 
-/// Installed runtimes, described by the metadata written at install time so
-/// aliases such as `lts/*` resolve without network access.
 fn scan(home: &Path) -> Vec<Entry> {
     let Ok(dir) = fs::read_dir(runtime_root(home)) else {
         return Vec::new();
@@ -434,7 +409,6 @@ fn install(home: &Path, version: &Version, lts: Option<&str>) -> Result<Node> {
     fs::write(unpacked.join(".nv.json"), serde_json::to_vec(&meta)?)?;
     let dest = runtime_dir(home, version);
     if dest.exists() && installed(home, version).is_none() {
-        // Leftover from an interrupted install; the lock is held.
         fs::remove_dir_all(&dest).with_context(|| format!("removing {}", dest.display()))?;
     }
     if let Err(err) = fs::rename(&unpacked, &dest)
@@ -446,16 +420,6 @@ fn install(home: &Path, version: &Version, lts: Option<&str>) -> Result<Node> {
         .with_context(|| format!("node v{value} is incomplete in {}", dest.display()))
 }
 
-/// Returns a Node.js runtime for `spec`: a matching managed runtime, else the
-/// highest matching fnm/nvm/system release borrowed read-only in place, else a
-/// fresh managed install. Borrowed runtimes are never owned, touched or kept;
-/// callers needing durability (`nv install`, tool launchers) must use
-/// [`ensure_managed`].
-///
-/// `spec` accepts `lts/*`, `lts/<codename>`, `node`, `stable`, exact versions
-/// with or without a `v` prefix, partial versions and semver ranges. Only
-/// stable official releases are considered and only Linux x64/arm64 is
-/// supported. Invalid specs are rejected before any file or network access.
 pub fn ensure(home: &Path, spec: &str) -> Result<Node> {
     for_project(home, spec, true)
 }
@@ -464,9 +428,6 @@ pub fn for_project(home: &Path, spec: &str, allow_install: bool) -> Result<Node>
     resolve(home, spec, !external::disabled(), allow_install)
 }
 
-/// Returns an nv-owned runtime for `spec`, installing it if needed. An
-/// installed runtime matching `spec` is reused without network access, and
-/// installation is serialised across processes and published atomically.
 pub fn ensure_managed(home: &Path, spec: &str) -> Result<Node> {
     resolve(home, spec, false, true)
 }
@@ -479,7 +440,6 @@ fn resolve(home: &Path, spec: &str, borrow: bool, allow_install: bool) -> Result
     );
     let parsed = parse_spec(spec)?;
     let target = target()?;
-    // Reuse installed versions even when the release index is stale or absent.
     if let Some(node) =
         pick(&scan(home), &parsed, target).and_then(|version| installed(home, &version))
     {
@@ -561,12 +521,10 @@ mod tests {
         assert_eq!(pick_spec("22.1.0 - 24", x64).as_deref(), Some("24.3.1"));
         assert_eq!(pick_spec(">=22 || 20", x64).as_deref(), Some("26.15.0"));
         assert_eq!(pick_spec("node@22", x64).as_deref(), Some("22.14.0"));
-        // Prereleases are never selected.
         assert_eq!(pick_spec(">=20", x64).as_deref(), Some("26.15.0"));
         assert!(pick_spec("lts/hydrogen", x64).is_none());
         assert!(pick_spec("21", x64).is_none());
         assert!(pick_spec("24.3.1", "linux-arm64").is_some());
-        // A release without an arm64 tarball cannot be selected there.
         assert!(pick_spec("22.14.0", "linux-arm64").is_none());
     }
 
@@ -619,7 +577,6 @@ mod tests {
         assert_eq!(node.bin, bin);
         assert_eq!(node, ensure(home, "24")?);
         assert_eq!(node, ensure(home, "v24.3.1")?);
-        // Nothing downloads: every match above is already on disk.
         assert!(
             !home.join("runtimes/.lock").exists(),
             "reuse must not take the install lock"

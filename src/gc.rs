@@ -1,19 +1,3 @@
-//! Garbage collection for state under NV_HOME.
-//!
-//! The caller holds the exclusive NV_HOME lock, so no nv install or project
-//! command can run while candidates are inspected. Preview is the default;
-//! `apply` only removes what is classified here as unreferenced or
-//! regenerable. Anything nv does not fully recognise as its own is left
-//! alone: symlinks (including intermediate path components) are never
-//! followed, and runtime directories without valid install metadata are
-//! treated as foreign.
-//!
-//! Project protection follows runtime resolution: the declared Node spec
-//! protects the highest installed version satisfying it, and every recorded
-//! last-synced version stays protected. Sleeping and discovered projects
-//! count; roots that are gone do not. Explicit nv installs/pins and `nv tool`
-//! launchers are protected too.
-
 use crate::node;
 use crate::registry::Registry;
 use anyhow::{Context, Result};
@@ -22,21 +6,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// Runtimes and package installs untouched for this long are idle.
 const IDLE: Duration = Duration::from_secs(30 * 86_400);
-/// Launchers written by `nv tool` are tiny shell scripts.
 const LAUNCHER_LIMIT: u64 = 256 * 1024;
 
-/// Remove unreferenced nv-managed runtimes and stale regenerable caches.
-/// Without `apply` nothing is deleted.
 pub fn collect(home: &Path, db: &Registry, apply: bool) -> Result<()> {
     collect_at(home, db, apply, SystemTime::now())
 }
 
 fn collect_at(home: &Path, db: &Registry, apply: bool, now: SystemTime) -> Result<()> {
     let items = db.inventory()?;
-    // Declared Node specs and exact last-synced versions protect runtimes.
-    // A missing project root cannot run, so it protects nothing.
     let mut node_specs = HashSet::new();
     let mut installed_nodes = HashSet::new();
     let mut manager_specs = HashSet::new();
@@ -124,7 +102,6 @@ fn safe_dir(home: &Path, parts: &[&str]) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Read `nv tool` launchers so the runtime they pin on PATH is preserved.
 fn launcher_text(home: &Path) -> Result<Vec<String>> {
     let mut text = Vec::new();
     let Some(dir) = safe_dir(home, &["bin"]) else {
@@ -134,7 +111,6 @@ fn launcher_text(home: &Path) -> Result<Vec<String>> {
         return Ok(text);
     };
     for entry in entries.flatten() {
-        // Never follow a symlinked launcher.
         let Some(meta) = fs::symlink_metadata(entry.path()).ok() else {
             continue;
         };
@@ -155,21 +131,15 @@ fn referenced_by_launcher(path: &Path, launchers: &[String]) -> bool {
     })
 }
 
-/// Metadata only for a real directory; a symlink is rejected so nothing
-/// outside NV_HOME can be reached through a planted link.
 fn real_dir(path: &Path) -> Option<fs::Metadata> {
     let meta = fs::symlink_metadata(path).ok()?;
     (meta.file_type().is_dir() && !meta.file_type().is_symlink()).then_some(meta)
 }
 
-/// True when `time` is at least [`IDLE`] before `now`. Future timestamps are
-/// not idle, so clocks skewed forward never make data collectable.
 fn idle_time(time: SystemTime, now: SystemTime) -> bool {
     now.duration_since(time).is_ok_and(|age| age >= IDLE)
 }
 
-/// True when both mtime and atime are idle. Unreadable timestamps are treated
-/// as active so nothing is collected on incomplete information.
 fn idle(meta: &fs::Metadata, now: SystemTime) -> bool {
     match (meta.modified().ok(), meta.accessed().ok()) {
         (Some(modified), Some(accessed)) => idle_time(modified, now) && idle_time(accessed, now),
@@ -182,8 +152,6 @@ fn modified_before(meta: &fs::Metadata, now: SystemTime) -> bool {
         .is_ok_and(|modified| idle_time(modified, now))
 }
 
-/// Version and LTS codename from the install metadata written by nv. Only a
-/// complete runtime with both binaries qualifies.
 fn node_version(dir: &Path) -> Option<(String, Option<String>)> {
     let marker = dir.join(".nv.json");
     let meta = fs::symlink_metadata(&marker).ok()?;
@@ -237,7 +205,6 @@ fn collect_node(
         let Some((version, lts)) = node_version(&path) else {
             continue;
         };
-        // nv publishes each runtime under its exact version.
         if path.file_name().and_then(|n| n.to_str()) != Some(version.as_str()) {
             continue;
         }
@@ -246,7 +213,6 @@ fn collect_node(
         };
         runtimes.push((path, version, lts, parsed));
     }
-    // Each declared spec resolves to the highest matching installed version.
     let mut selected = HashSet::new();
     for spec in specs {
         if let Some((path, _, _, _)) = runtimes
@@ -276,7 +242,6 @@ fn collect_node(
         {
             continue;
         }
-        // Any recently touched file keeps the runtime busy.
         if !tree_idle(&path, now) {
             continue;
         }
@@ -296,7 +261,6 @@ fn remove_node(path: &Path, version: &str, apply: bool) -> Result<bool> {
         );
         return Ok(true);
     }
-    // Repeat every identity check immediately before deleting.
     let valid = real_dir(path).is_some()
         && path.file_name().and_then(|n| n.to_str()) == Some(version)
         && node_version(path).is_some_and(|(current, _)| current == version);
@@ -308,7 +272,6 @@ fn remove_node(path: &Path, version: &str, apply: bool) -> Result<bool> {
     Ok(true)
 }
 
-/// Version recorded by `manager::provision` for a bun/deno runtime.
 fn provisioned_version(dir: &Path, name: &str) -> Option<String> {
     let bin = dir.join("node_modules/.bin");
     if fs::symlink_metadata(bin.join(name)).is_err() {
@@ -422,7 +385,6 @@ fn prune_cache(home: &Path, now: SystemTime, apply: bool, bun_safe: bool) -> Res
     Ok(removed)
 }
 
-/// True only when every non-symlink entry under `root` is idle. Symlinks are
 /// neither followed nor counted: removing the tree unlinks them in place.
 fn tree_idle(root: &Path, now: SystemTime) -> bool {
     if real_dir(root).is_none() {

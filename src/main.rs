@@ -1,7 +1,10 @@
+mod backend;
+mod cli;
 mod dashboard;
 mod discovery;
 mod gc;
 mod manager;
+mod native;
 mod node;
 mod project;
 mod registry;
@@ -11,173 +14,20 @@ mod tools;
 mod workspace;
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Parser, Subcommand};
+use clap::Parser;
+use cli::{Action, Cli, Tool};
 use manager::Manager;
 use project::Project;
 use registry::Registry;
-use session::{ProjectGuard, exclusive as project_lock, handoff, lease};
+use session::{exclusive as project_lock, handoff, lease};
 use std::{
     env,
-    ffi::OsString,
     fs::{self, File},
     io::{IsTerminal, Write},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{ExitCode, ExitStatus},
 };
-
-#[derive(Parser)]
-#[command(version, about)]
-struct Cli {
-    /// Select a project directory.
-    #[arg(short = 'C', long, global = true)]
-    directory: Option<PathBuf>,
-    /// Choose a manager for an unpinned project. Never overrides a lockfile.
-    #[arg(long, global = true, value_parser = ["npm", "pnpm", "yarn", "bun"])]
-    manager: Option<String>,
-    #[command(subcommand)]
-    action: Option<Action>,
-}
-
-#[derive(Subcommand)]
-enum Action {
-    /// Discover projects without installing dependencies or adopting existing trees.
-    Scan {
-        #[arg(default_value = ".")]
-        path: PathBuf,
-        #[arg(long, default_value_t = 4)]
-        depth: usize,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Browse local projects (the default in a terminal).
-    Dashboard,
-    /// Print an optional POSIX shell activation: eval "$(nv env)".
-    Env {
-        #[arg(long)]
-        off: bool,
-    },
-    /// Preview unused managed runtimes, caches and missing checkouts.
-    Gc {
-        #[arg(long)]
-        apply: bool,
-    },
-    /// Create a private package.json (defaults to pnpm).
-    Init,
-    /// Install a runtime or manager, e.g. node@22, bun@1, deno@2 or pnpm@10.
-    Install { spec: String },
-    /// Resolve node@<version> and write an exact .node-version.
-    Pin { spec: String },
-    /// Show project selection without downloading or running code.
-    Info {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Check recorded environments for missing or stale dependencies.
-    Doctor {
-        #[arg(long)]
-        all: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Install dependencies even if the project looks current.
-    Sync,
-    /// List scripts, or sync when necessary and run a package script.
-    Run {
-        /// Require an existing runtime, manager and up-to-date install.
-        #[arg(long)]
-        no_sync: bool,
-        script: Option<String>,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<OsString>,
-    },
-    /// Launch a project's installed executable without fetching a standalone package.
-    Exec {
-        /// Require an existing runtime, manager and up-to-date install.
-        #[arg(long)]
-        no_sync: bool,
-        binary: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<OsString>,
-    },
-    /// Launch the selected Node runtime without syncing dependencies.
-    Node {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<OsString>,
-    },
-    /// Add dependencies through the project's package manager.
-    Add {
-        #[arg(short = 'D', long)]
-        dev: bool,
-        #[arg(required = true)]
-        packages: Vec<String>,
-    },
-    /// Remove dependencies through the project's package manager.
-    Remove {
-        #[arg(required = true)]
-        packages: Vec<String>,
-    },
-    /// Run a package on demand using the managed npm exec cache.
-    X {
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<OsString>,
-    },
-    /// Install an isolated CLI into NV_HOME/bin.
-    Tool {
-        #[command(subcommand)]
-        command: Tool,
-    },
-    /// Report outdated dependencies via each project's native manager.
-    Outdated {
-        #[arg(long)]
-        all: bool,
-    },
-    /// List discovered and managed projects.
-    List {
-        #[arg(long)]
-        json: bool,
-        /// Use registry data only; no scan or live health checks.
-        #[arg(long)]
-        cached: bool,
-    },
-    /// Discover and list this Git repository's linked checkouts and their projects.
-    Worktrees {
-        #[arg(long)]
-        json: bool,
-        #[arg(long, default_value_t = 4)]
-        depth: usize,
-    },
-    /// Measure allocated storage, counting hardlinks once.
-    Storage,
-    /// Preview removing a registered root node_modules. Use --apply to remove it.
-    Sleep {
-        path: Option<PathBuf>,
-        #[arg(long)]
-        apply: bool,
-    },
-    /// Forget vanished projects or sleep inactive installs (preview by default).
-    Clean {
-        #[arg(long)]
-        unused: bool,
-        #[arg(long, value_name="DAYS", value_parser=days)]
-        inactive: Option<u64>,
-        #[arg(long)]
-        apply: bool,
-    },
-}
-
-#[derive(Subcommand)]
-enum Tool {
-    Install { package: String },
-}
-
-fn days(s: &str) -> Result<u64, String> {
-    s.trim_end_matches('d')
-        .parse::<u64>()
-        .ok()
-        .filter(|n| *n <= 365000)
-        .ok_or_else(|| "expected days, e.g. 90d".into())
-}
 
 fn json(value: &(impl serde::Serialize + ?Sized)) -> Result<()> {
     let mut out = std::io::stdout().lock();
@@ -242,6 +92,9 @@ fn exit(status: ExitStatus) -> ExitCode {
 
 fn outdated(home: &Path, project: &Project) -> Result<ExitCode> {
     let _lock = project_lock(home, &project.root)?;
+    if project.manager == native::NAME {
+        return native::outdated(&project.root);
+    }
     let node = node::ensure(home, &project.node)?;
     let manager = Manager::ensure(home, &node, &project.manager)?;
     if manager.name == "yarn" && !manager.id.starts_with("yarn@1.") {
@@ -255,83 +108,19 @@ fn outdated(home: &Path, project: &Project) -> Result<ExitCode> {
     ))
 }
 
-fn execute(
-    home: &Path,
-    db: Registry,
-    project: &Project,
-    action: &Action,
-    usage: &File,
-) -> Result<ExitCode> {
-    if let Action::Run {
-        script: Some(script),
-        ..
-    } = action
-    {
-        project.script(script)?;
-    }
-    let root = &project.root;
-    let launch = matches!(action, Action::Run { .. } | Action::Exec { .. });
-    let guard = ProjectGuard::acquire(home, root, launch)?;
-    let allow_install = !matches!(
-        action,
-        Action::Run { no_sync: true, .. } | Action::Exec { no_sync: true, .. }
-    );
-    let node = node::for_project(home, &project.node, allow_install)?;
-    let manager = Manager::for_project(home, &node, &project.manager, allow_install)?;
-    let warm = launch && db.current(root, &project.stamp(&node.version, &manager.id)?)?;
-    if !warm {
-        ensure!(
-            allow_install,
-            "dependencies not current in {}; run nv sync",
-            root.display()
-        );
-        guard.exclusive(root)?;
-        let previous = db.stamp(root)?;
-        db.invalidate(root)?;
-        if let Action::Add { packages, .. } | Action::Remove { packages } = action {
-            let mut cmd = manager.cmd(home, &node, &project.package)?;
-            cmd.env("NV_INSTALL_ROOT", root)
-                .arg(match (action, manager.name == "npm") {
-                    (Action::Add { .. }, true) => "install",
-                    (Action::Add { .. }, false) => "add",
-                    (_, true) => "uninstall",
-                    (_, false) => "remove",
-                });
-            if matches!(action, Action::Add { dev: true, .. }) {
-                cmd.arg("-D");
-            }
-            manager::check(cmd.args(packages).status()?, "dependency edit")?;
-        } else {
-            let rebuild = previous
-                .as_deref()
-                .and_then(|s| s.split_once(':'))
-                .is_some_and(|(old, _)| old != node.version);
-            manager.install(home, &node, project, rebuild)?;
-        }
-        db.record(
-            root,
-            &node.version,
-            &manager.id,
-            &project.stamp(&node.version, &manager.id)?,
-        )?;
-    }
-    let command = match action {
-        Action::Run {
-            script: Some(script),
-            args,
-            ..
-        } => manager.run(home, &node, &project.package, script, args)?,
-        Action::Exec { binary, args, .. } => manager.local(home, &node, project, binary, args)?,
-        _ => return Ok(ExitCode::SUCCESS),
-    };
-    drop(db);
-    let active = guard.running()?;
-    handoff(command, &[usage, &active])
-}
-
 fn init(home: &Path, cwd: &Path, preferred: Option<&str>) -> Result<()> {
     let path = cwd.join("package.json");
     ensure!(!path.exists(), "package.json already exists");
+    let name = cwd
+        .file_name()
+        .context("expected a project directory")?
+        .to_string_lossy()
+        .to_lowercase()
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-");
+    let mut data = serde_json::json!({"name":name,"private":true,"version":"0.1.0","type":"module","scripts":{}});
+    if preferred == Some(native::NAME) {
+        return native::init(cwd, &data);
+    }
     let spec = match preferred.unwrap_or("pnpm") {
         "pnpm" => "pnpm@10",
         "bun" => "bun@1",
@@ -340,13 +129,7 @@ fn init(home: &Path, cwd: &Path, preferred: Option<&str>) -> Result<()> {
     };
     let node = node::ensure(home, "lts/*")?;
     let pm = Manager::ensure(home, &node, spec)?;
-    let name = cwd
-        .file_name()
-        .context("expected a project directory")?
-        .to_string_lossy()
-        .to_lowercase()
-        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "-");
-    let data = serde_json::json!({"name":name,"private":true,"version":"0.1.0","type":"module","packageManager":pm.id,"scripts":{}});
+    data["packageManager"] = pm.id.as_str().into();
     writeln!(
         File::create_new(path)?,
         "{}",
@@ -460,7 +243,35 @@ fn run() -> Result<ExitCode> {
             gc::collect(&home, &db, *apply)?;
             db.clean(true, None, *apply)?;
         }
-        Action::Init => init(&home, &cwd, preferred)?,
+        Action::Init { native } => {
+            ensure!(
+                !native || preferred.is_none_or(|m| m == native::NAME),
+                "conflicting manager choices"
+            );
+            init(
+                &home,
+                &cwd,
+                if *native {
+                    Some(native::NAME)
+                } else {
+                    preferred
+                },
+            )?;
+        }
+        Action::Migrate {
+            dry_run,
+            rollback,
+            json,
+        } => {
+            let project = find()?;
+            let _guard = project_lock(&home, &project.root)?;
+            native::migrate(&project.root, &db, *dry_run, *rollback, *json)?;
+        }
+        Action::Export { dry_run } => {
+            let project = Project::find(&cwd, None)?;
+            let _guard = project_lock(&home, &project.root)?;
+            native::export(&project.root, preferred.unwrap_or("npm"), *dry_run)?;
+        }
         Action::Install { spec } => {
             if let Some(version) = spec.strip_prefix("node@") {
                 let node = node::ensure_managed(&home, version)?;
@@ -571,7 +382,7 @@ fn run() -> Result<ExitCode> {
             }
         }
         Action::Env { .. } | Action::X { .. } | Action::Node { .. } => unreachable!(),
-        _ => return execute(&home, db, &find()?, &action, &usage),
+        _ => return backend::execute(&home, db, &find()?, &action, &usage),
     }
     Ok(ExitCode::SUCCESS)
 }

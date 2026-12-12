@@ -1,4 +1,4 @@
-use crate::{node::Node, project::Project};
+use crate::{cli::Action, node::Node, project::Project};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 use std::{
@@ -222,6 +222,23 @@ impl Manager {
         Ok(cmd)
     }
 
+    pub fn edit(&self, home: &Path, node: &Node, project: &Project, action: &Action) -> Result<()> {
+        let npm = self.name == "npm";
+        let (verb, packages, dev) = match action {
+            Action::Add { packages, dev } => (if npm { "install" } else { "add" }, packages, *dev),
+            Action::Remove { packages } => {
+                (if npm { "uninstall" } else { "remove" }, packages, false)
+            }
+            _ => unreachable!(),
+        };
+        let mut cmd = self.cmd(home, node, &project.package)?;
+        cmd.env("NV_INSTALL_ROOT", &project.root).arg(verb);
+        if dev {
+            cmd.arg("-D");
+        }
+        check(cmd.args(packages).status()?, "dependency edit")
+    }
+
     pub fn install(
         &self,
         home: &Path,
@@ -276,7 +293,7 @@ impl Manager {
     }
 
     pub fn local(
-        &self,
+        manager: Option<&Self>,
         home: &Path,
         node: &Node,
         project: &Project,
@@ -291,8 +308,11 @@ impl Manager {
                 && name != "..",
             "expected a local binary name"
         );
-        if self.name == "yarn" && project.root.join(".pnp.cjs").is_file() {
-            let mut cmd = self.cmd(home, node, &project.package)?;
+        if let Some(pm) = manager
+            && pm.name == "yarn"
+            && project.root.join(".pnp.cjs").is_file()
+        {
+            let mut cmd = pm.cmd(home, node, &project.package)?;
             cmd.args(["run", "--binaries-only", name]).args(args);
             return Ok(cmd);
         }
@@ -310,7 +330,7 @@ impl Manager {
         let mut cmd = command(
             home,
             node,
-            &self.bin,
+            manager.map_or(&node.bin, |pm| &pm.bin),
             target
                 .join(name)
                 .to_str()

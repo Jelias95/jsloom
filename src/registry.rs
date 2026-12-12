@@ -1,10 +1,3 @@
-//! SQLite-backed registry of projects that nv has synced or run.
-//!
-//! Only canonical project roots are stored. `record` is called by the sync/run
-//! path while the project lock is held; this module never takes that lock for
-//! `record`/`stamp`. `sleep` (also reachable through `clean`) does take it and
-//! revalidates everything before deleting `node_modules`.
-
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, Metadata};
 use std::io::ErrorKind;
@@ -16,22 +9,8 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use walkdir::WalkDir;
 
-/// Registry database lives at `<home>/registry.db`.
 const DB_NAME: &str = "registry.db";
 
-/// Lockfiles that make an install reconstructible. A project needs one of
-/// these at its root before `node_modules` may be slept.
-const LOCKFILES: [&str; 6] = [
-    "package-lock.json",
-    "npm-shrinkwrap.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "bun.lock",
-    "bun.lockb",
-];
-
-/// Yarn Plug'n'Play marker: a ready install with no `node_modules`. It is
-/// never sleepable because there is no install tree to remove.
 const PNP_MARKER: &str = ".pnp.cjs";
 
 #[derive(serde::Serialize)]
@@ -101,10 +80,6 @@ impl Registry {
         Ok(Self { home, conn })
     }
 
-    /// Remember a successful sync/run for `root`. Canonicalizes the root and
-    /// captures the directory identity of `root` and `node_modules`; a root
-    /// is marked synced when `node_modules` is a real directory or the project
-    /// is a Yarn PnP install (`.pnp.cjs`).
     pub fn record(&self, root: &Path, node: &str, manager: &str, stamp: &str) -> Result<()> {
         let root = fs::canonicalize(root)
             .with_context(|| format!("resolving project root {}", root.display()))?;
@@ -156,7 +131,6 @@ impl Registry {
         Ok(())
     }
 
-    /// Current dependency stamp recorded for `root`, if known.
     pub fn stamp(&self, root: &Path) -> Result<Option<String>> {
         let Ok(canonical) = fs::canonicalize(root) else {
             return Ok(None);
@@ -198,9 +172,6 @@ impl Registry {
         Ok(true)
     }
 
-    /// Clear the recorded dependency stamp for a canonical root, if present.
-    /// Call before modifying an existing install so a stale stamp is never
-    /// mistaken for current.
     pub fn invalidate(&self, root: &Path) -> Result<()> {
         let Ok(canonical) = fs::canonicalize(root) else {
             return Ok(());
@@ -229,7 +200,6 @@ impl Registry {
         Ok(paths.collect::<rusqlite::Result<_>>()?)
     }
 
-    // Discovery never adopts existing installs or marks them eligible for cleanup.
     pub fn discover(&self, base: &Path, depth: usize) -> Result<BTreeSet<PathBuf>> {
         let roots = crate::discovery::scan(base, &self.home, depth)?;
         let tx = self.conn.unchecked_transaction()?;
@@ -419,9 +389,6 @@ impl Registry {
         Ok(())
     }
 
-    /// Print allocated disk usage per nv category. Allocation is the on-disk
-    /// block count, hardlinks are counted once across all categories, and
-    /// symlinks are never followed or counted.
     pub fn storage(&self) -> Result<()> {
         let mut seen = HashSet::new();
         let mut report: Vec<(String, u64)> = Vec::new();
@@ -431,6 +398,7 @@ impl Registry {
             ("home/managers", self.home.join("managers")),
             ("home/tools", self.home.join("tools")),
             ("home/cache", self.home.join("cache")),
+            ("home/store", self.home.join("store")),
         ] {
             let (bytes, errs) = dir_alloc(&path, &mut seen);
             errors += errs;
@@ -453,13 +421,6 @@ impl Registry {
         Ok(())
     }
 
-    /// Delete `node_modules` for a recorded, synced root. Without `apply` this
-    /// only reports what would be removed (the default). The project lock is
-    /// taken and all eligibility checks are repeated under it.
-    ///
-    /// The caller path is canonicalized for lookup only; deletion always uses
-    /// the recorded directory, whose identity must still match the one seen
-    /// when it was synced.
     pub fn sleep(&self, root: &Path, apply: bool) -> Result<()> {
         let root = fs::canonicalize(root)
             .with_context(|| format!("resolving project root {}", root.display()))?;
@@ -468,10 +429,6 @@ impl Registry {
         self.sleep_locked(key, None, apply)
     }
 
-    /// Forget roots whose directory is gone, and sleep synced roots unused
-    /// for at least `inactive_days`. Inactivity is checked while listing and
-    /// again under the project lock; recorded roots are never re-canonicalized
-    /// here, so a replaced root is rejected rather than followed.
     pub fn clean(&self, unused: bool, inactive_days: Option<u64>, apply: bool) -> Result<()> {
         if unused {
             let mut forgotten = 0usize;
@@ -526,7 +483,6 @@ impl Registry {
         Ok(())
     }
 
-    /// All recorded canonical roots, sorted.
     pub fn roots(&self) -> Result<Vec<PathBuf>> {
         Ok(self
             .load_all()?
@@ -535,9 +491,6 @@ impl Registry {
             .collect())
     }
 
-    /// Eligibility is rechecked against the live filesystem and registry while
-    /// the caller holds the project lock. `min_inactive_days` re-checks the
-    /// recorded age so a sync that happened after listing wins.
     fn sleep_locked(&self, root: &str, min_inactive_days: Option<u64>, apply: bool) -> Result<()> {
         let path = Path::new(root);
         let entry = self
@@ -570,14 +523,8 @@ impl Registry {
             bail!("{} changed since it was recorded", nm.display());
         }
         if !has_lockfile(path) {
-            bail!(
-                "{} has no reconstructible lockfile (looked for {})",
-                path.display(),
-                LOCKFILES.join(", ")
-            );
+            bail!("{} has no reconstructible lockfile", path.display());
         }
-        // Hardlinked install files are shared, so this is the tree's own
-        // allocation, not a promise of bytes returned to the disk.
         let allocation = dir_alloc(&nm, &mut HashSet::new()).0;
         if !apply {
             println!(
@@ -649,8 +596,6 @@ fn identity(meta: &Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
-/// Metadata only for a path that is a real directory: symlinks (to a
-/// directory or anything else) are rejected.
 fn real_dir_metadata(path: &Path) -> Option<Metadata> {
     let meta = fs::symlink_metadata(path).ok()?;
     let ft = meta.file_type();
@@ -658,7 +603,7 @@ fn real_dir_metadata(path: &Path) -> Option<Metadata> {
 }
 
 fn has_lockfile(root: &Path) -> bool {
-    LOCKFILES.iter().any(|name| {
+    crate::project::LOCKS.iter().any(|(name, _)| {
         fs::symlink_metadata(root.join(name))
             .map(|m| m.file_type().is_file())
             .unwrap_or(false)
@@ -676,8 +621,6 @@ fn pnp_marker(root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Project paths are stored as SQLite TEXT, so non-UTF-8 roots cannot be
-/// represented and are rejected instead of being lossily mangled.
 fn utf8_path(path: &Path) -> Result<&str> {
     path.to_str()
         .with_context(|| format!("project path is not valid UTF-8: {}", path.display()))
@@ -735,7 +678,6 @@ pub fn tree_size(path: &Path) -> String {
     }
 }
 
-/// Walk a directory without following symlinks and sum allocated bytes.
 /// `(dev, ino)` pairs are inserted into `seen`, so hardlinked files are only
 /// counted once globally.
 fn dir_alloc(path: &Path, seen: &mut HashSet<(u64, u64)>) -> (u64, usize) {

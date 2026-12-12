@@ -7,7 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const LOCKS: &[(&str, &str)] = &[
+pub const LOCKS: &[(&str, &str)] = &[
+    (crate::native::LOCK, crate::native::NAME),
     ("npm-shrinkwrap.json", "npm"),
     ("package-lock.json", "npm"),
     ("pnpm-lock.yaml", "pnpm"),
@@ -113,6 +114,22 @@ pub fn node_spec(dir: &Path, data: &Value) -> Result<Option<String>> {
 }
 
 fn manager(dir: &Path, data: &Value, preferred: Option<&str>) -> Result<String> {
+    let lock = dir.join(crate::native::LOCK);
+    if lock.try_exists()? || lock.is_symlink() {
+        ensure!(
+            lock.symlink_metadata()?.is_file(),
+            "nv.lock must be a regular file"
+        );
+        ensure!(
+            preferred.is_none_or(|p| p == crate::native::NAME),
+            "nv.lock selects native mode; use nv migrate --rollback to restore the original manager"
+        );
+        return Ok(crate::native::NAME.into());
+    }
+    ensure!(
+        preferred != Some(crate::native::NAME),
+        "no nv.lock; use nv migrate or nv init --native"
+    );
     let mut locked = None;
     for &(file, name) in LOCKS {
         if dir.join(file).is_file() {

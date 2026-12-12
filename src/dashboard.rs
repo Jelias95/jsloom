@@ -1,10 +1,3 @@
-//! Read-only terminal project browser.
-//!
-//! `run` draws the cached registry snapshot immediately, then merges a
-//! background discovery + inventory pass. The terminal (raw mode plus the
-//! alternate screen) is restored on every exit path. Nothing here deletes
-//! files or executes programs; `c` prints a `cd` command after exit.
-
 use std::{
     collections::HashMap,
     fs,
@@ -32,7 +25,6 @@ const MIN_HEIGHT: u16 = 8;
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const SCAN_DEPTH: usize = 4;
 
-/// Terminal handle that restores the user's screen even when drawing fails.
 struct Screen {
     out: Stdout,
     active: bool,
@@ -97,7 +89,6 @@ impl Sort {
     }
 }
 
-/// Structured narrowing on top of the free-text filter.
 #[derive(PartialEq)]
 enum Scope {
     Branch(Option<String>),
@@ -147,8 +138,6 @@ struct App {
     quit: bool,
 }
 
-/// Version shown for an item: the pin read from the project once the full
-/// inventory arrives, otherwise the last recorded install.
 fn node_of(item: &Item) -> &str {
     if item.node.is_empty() {
         item.installed_node.as_deref().unwrap_or("")
@@ -166,7 +155,6 @@ fn manager_of(item: &Item) -> &str {
 }
 
 fn repo_name(common: &Path) -> String {
-    // `common` is the shared `.git` directory; name the repo by its parent.
     let dir = if common.file_name().is_some_and(|n| n == ".git") {
         common.parent().unwrap_or(common)
     } else {
@@ -188,8 +176,6 @@ fn status_rank(status: &str) -> u8 {
     }
 }
 
-/// Start discovery plus a full inventory on a separate registry connection so
-/// the UI thread never waits on the directory walk or hashing.
 fn spawn_scan(home: &Path, cwd: &Path) -> Scan {
     let (tx, rx) = mpsc::channel();
     let (home, cwd) = (home.to_path_buf(), cwd.to_path_buf());
@@ -457,7 +443,6 @@ fn haystack(item: &Item) -> String {
     text.to_lowercase()
 }
 
-/// POSIX single-quote unless the path is plainly safe.
 fn quote(text: &str) -> String {
     let safe = !text.is_empty()
         && text
@@ -480,8 +465,6 @@ fn status_color(status: &str) -> Color {
     }
 }
 
-/// Replace terminal control characters so registry or filesystem data can
-/// never move the cursor, clear the screen, or inject escapes of its own.
 fn clean(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { '\u{fffd}' } else { c })
@@ -513,7 +496,6 @@ fn fit(text: &str, max: usize) -> String {
     out
 }
 
-/// Keep the tail of a long path, where the project name lives.
 fn fit_end(text: &str, max: usize) -> String {
     if width(text) <= max {
         return text.to_string();
@@ -542,8 +524,6 @@ fn padded(text: &str, max: usize) -> String {
     out
 }
 
-/// Path relative to the scan directory (or `~`) so the project name, not the
-/// shared prefix, uses the column.
 fn short_path(root: &Path, cwd: &Path, home: Option<&Path>) -> String {
     if let Ok(rel) = root.strip_prefix(cwd) {
         let rel = rel.display().to_string();
@@ -569,8 +549,6 @@ fn branch_label(item: &Item) -> String {
     }
 }
 
-/// Fixed column widths per terminal width; the project column takes the rest.
-/// Columns are dropped (least useful first) rather than overlapping.
 struct Columns {
     status: usize,
     branch: usize,
@@ -587,7 +565,6 @@ fn columns(w: usize) -> Columns {
         manager: 12,
         when: 10,
     };
-    // Keep at least 20 cells for the project.
     let need = |c: &Columns| 2 + c.status + c.branch + c.node + c.manager + c.when + 20;
     for drop in [3, 4, 2, 1] {
         if need(&c) <= w {
@@ -647,7 +624,6 @@ fn render_full(out: &mut impl io::Write, app: &mut App, w: usize, h: usize) -> i
         None => clean(&app.cwd.display().to_string()),
     };
 
-    // Title: scope of the dashboard plus background state.
     let state = if app.scan.is_some() {
         format!("{} scanning", SPINNER[app.tick % SPINNER.len()])
     } else if app.scanned {
@@ -674,7 +650,6 @@ fn render_full(out: &mut impl io::Write, app: &mut App, w: usize, h: usize) -> i
         cursor::MoveToNextLine(1)
     )?;
 
-    // Status line: filter editor, message, or counts.
     if app.editing {
         let text = format!(" filter › {}", clean(&app.filter));
         line(out, &text, w, Some(Color::Yellow))?;
@@ -776,7 +751,6 @@ fn render_full(out: &mut impl io::Write, app: &mut App, w: usize, h: usize) -> i
         }
     }
 
-    // Details: full path, checkout context, detail and storage, then keys.
     queue!(out, cursor::MoveTo(0, h.saturating_sub(3) as u16))?;
     if let Some(item) = app.selected() {
         let mut context = clean(&item.root.display().to_string());
@@ -840,8 +814,6 @@ fn event_loop(app: &mut App) -> Result<()> {
         app.poll_storage();
         let (width, height) = terminal::size().unwrap_or((80, 24));
         render(app, width, height).context("drawing dashboard")?;
-        // Block on input when idle; wake for spinner and results while busy.
-        // Avoid a full spinner interval of input latency on a small scan.
         let interval = Duration::from_millis(12 << app.tick.min(3));
         let ready = !app.busy() || event::poll(interval).context("polling terminal")?;
         if ready && let Event::Key(key) = event::read().context("reading terminal event")? {

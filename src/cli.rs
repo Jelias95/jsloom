@@ -1,0 +1,171 @@
+use clap::{Parser, Subcommand};
+use std::{ffi::OsString, path::PathBuf};
+#[derive(Parser)]
+#[command(version, about)]
+pub struct Cli {
+    /// Select a project directory.
+    #[arg(short = 'C', long, global = true)]
+    pub directory: Option<PathBuf>,
+    /// Choose a manager for an unpinned project. Never overrides a lockfile.
+    #[arg(long, global = true, value_parser = ["npm", "pnpm", "yarn", "bun","nv"])]
+    pub manager: Option<String>,
+    #[command(subcommand)]
+    pub action: Option<Action>,
+}
+
+#[derive(Subcommand)]
+pub enum Action {
+    /// Discover projects without installing dependencies or adopting existing trees.
+    Scan {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long, default_value_t = 4)]
+        depth: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Browse local projects (the default in a terminal).
+    Dashboard,
+    /// Print an optional POSIX shell activation: eval "$(nv env)".
+    Env {
+        #[arg(long)]
+        off: bool,
+    },
+    /// Preview unused managed runtimes, caches and missing checkouts.
+    Gc {
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Initialize with pnpm (default), a selected manager or the native backend.
+    Init {
+        #[arg(long)]
+        native: bool,
+    },
+    /// Import a locked dependency graph without rewriting the original files.
+    Migrate {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        rollback: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write a portable manager lockfile without overwriting existing files.
+    Export {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Install a runtime or manager, e.g. node@22, bun@1, deno@2 or pnpm@10.
+    Install { spec: String },
+    /// Resolve node@<version> and write an exact .node-version.
+    Pin { spec: String },
+    /// Show project selection without downloading or running code.
+    Info {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check recorded environments for missing or stale dependencies.
+    Doctor {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install dependencies even if the project looks current.
+    Sync,
+    /// List scripts, or sync when necessary and run a package script.
+    Run {
+        /// Require an existing runtime, manager and up-to-date install.
+        #[arg(long)]
+        no_sync: bool,
+        script: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// Launch a project's installed executable without fetching a standalone package.
+    Exec {
+        /// Require an existing runtime, manager and up-to-date install.
+        #[arg(long)]
+        no_sync: bool,
+        binary: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// Launch the selected Node runtime without syncing dependencies.
+    Node {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// Add dependencies through the project's package manager.
+    Add {
+        #[arg(short = 'D', long)]
+        dev: bool,
+        #[arg(required = true)]
+        packages: Vec<String>,
+    },
+    /// Remove dependencies through the project's package manager.
+    Remove {
+        #[arg(required = true)]
+        packages: Vec<String>,
+    },
+    /// Run a package on demand using the managed npm exec cache.
+    X {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// Install an isolated CLI into NV_HOME/bin.
+    Tool {
+        #[command(subcommand)]
+        command: Tool,
+    },
+    /// Report outdated dependencies via each project's native manager.
+    Outdated {
+        #[arg(long)]
+        all: bool,
+    },
+    /// List discovered and managed projects.
+    List {
+        #[arg(long)]
+        json: bool,
+        /// Use registry data only; no scan or live health checks.
+        #[arg(long)]
+        cached: bool,
+    },
+    /// Discover and list this Git repository's linked checkouts and their projects.
+    Worktrees {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 4)]
+        depth: usize,
+    },
+    /// Measure allocated storage, counting hardlinks once.
+    Storage,
+    /// Preview removing a registered root node_modules. Use --apply to remove it.
+    Sleep {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Forget vanished projects or sleep inactive installs (preview by default).
+    Clean {
+        #[arg(long)]
+        unused: bool,
+        #[arg(long, value_name="DAYS", value_parser=days)]
+        inactive: Option<u64>,
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Tool {
+    Install { package: String },
+}
+
+fn days(s: &str) -> Result<u64, String> {
+    s.trim_end_matches('d')
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n <= 365000)
+        .ok_or_else(|| "expected days, e.g. 90d".into())
+}

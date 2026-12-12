@@ -10,12 +10,9 @@ use std::{
 };
 use walkdir::WalkDir;
 
-/// Git metadata files are tiny; anything larger is not a pointer we trust.
 const MAX_METADATA: u64 = 4096;
-/// Bound the worktree fan-out a single repository can add to an inventory.
 const MAX_WORKTREES: usize = 1024;
 
-/// Directories that never contain projects worth inventorying.
 const GENERATED: &[&str] = &[
     "node_modules",
     "target",
@@ -27,9 +24,6 @@ const GENERATED: &[&str] = &[
     "__pycache__",
 ];
 
-/// A Git checkout, linked or not. `common` is the canonical Git common
-/// directory, shared by every worktree of one repository. `branch` is `None`
-/// when HEAD is detached.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Checkout {
     pub root: PathBuf,
@@ -38,8 +32,6 @@ pub struct Checkout {
     pub linked: bool,
 }
 
-/// The validated Git checkout enclosing `path` (e.g. a nested package root).
-/// Never runs Git; see `exact` for the validation rules.
 pub fn checkout(path: &Path) -> Option<Checkout> {
     let path = fs::canonicalize(path).ok()?;
     path.ancestors()
@@ -96,14 +88,6 @@ fn exact(root: &Path) -> Option<Checkout> {
     })
 }
 
-/// Discover project workspace roots under `base`.
-///
-/// Dependency, build and hidden trees are pruned, symlinks are never followed
-/// and `home` is excluded. Each manifest is resolved once through `root_for`.
-/// The main and linked checkouts of every repository seen (including the one
-/// enclosing `base`) are walked the same way even when they live outside
-/// `base`; trees already covered by an earlier walk are not walked again.
-/// Never writes to stderr: callers may be drawing a UI.
 pub fn scan(base: &Path, home: &Path, depth: usize) -> Result<BTreeSet<PathBuf>> {
     let base = base
         .canonicalize()
@@ -137,7 +121,6 @@ pub fn scan(base: &Path, home: &Path, depth: usize) -> Result<BTreeSet<PathBuf>>
     Ok(roots)
 }
 
-// Record manifests and the Git common dirs of nested checkouts under `tree`.
 fn walk(
     tree: &Path,
     home: &Path,
@@ -164,7 +147,6 @@ fn walk(
     }
 }
 
-// Inaccessible or non-UTF-8 paths are skipped silently.
 fn add(roots: &mut BTreeSet<PathBuf>, dir: &Path) {
     if !dir
         .join("package.json")
@@ -173,7 +155,6 @@ fn add(roots: &mut BTreeSet<PathBuf>, dir: &Path) {
     {
         return;
     }
-    // Keep invalid projects in the inventory so they surface a diagnostic.
     let root = root_for(dir).unwrap_or_else(|_| dir.to_path_buf());
     if root.to_str().is_some() {
         roots.insert(root);
@@ -191,8 +172,6 @@ fn keep(entry: &walkdir::DirEntry, home: &Path) -> bool {
     (!name.starts_with('.') || name == ".worktrees") && !GENERATED.contains(&name.as_ref())
 }
 
-// Report stale Git metadata without invoking Git in newly discovered repositories.
-// Only nv's own registry entries may be removed; Git owns the worktree records.
 pub fn abandoned(roots: &[PathBuf]) -> Result<()> {
     let mut seen = BTreeSet::new();
     for root in roots {
@@ -243,7 +222,6 @@ fn records(common: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
-/// Canonical roots of linked worktrees whose metadata validates both ways.
 fn worktrees(common: &Path) -> Vec<PathBuf> {
     records(common)
         .into_iter()
@@ -256,7 +234,6 @@ fn worktrees(common: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Read a small regular file, refusing symlinks and oversized metadata.
 fn small_file(path: &Path) -> Option<String> {
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_METADATA {
@@ -265,7 +242,6 @@ fn small_file(path: &Path) -> Option<String> {
     fs::read_to_string(path).ok()
 }
 
-/// Resolve a pointer stored in `file`; relative targets are relative to its directory.
 fn resolve(file: &Path, target: &str) -> PathBuf {
     match file.parent() {
         Some(dir) => dir.join(target),
@@ -290,8 +266,6 @@ mod tests {
         Ok(())
     }
 
-    /// Link `worktree` to the repository at `main` using metadata files only.
-    /// `back` overrides the record's back-pointer.
     fn link(main: &Path, worktree: &Path, name: &str, back: Option<&Path>) -> Result<()> {
         let common = main.join(".git");
         let meta = common.join("worktrees").join(name);
@@ -314,7 +288,6 @@ mod tests {
         let root = tmp.path().canonicalize()?;
         let main = root.join("scan/repo");
         let linked = root.join("elsewhere/feature");
-        // The main checkout has no root manifest, only a nested package.
         manifest(&main.join("ui"), "{}")?;
         manifest(&linked.join("packages/ui"), "{}")?;
         manifest(&linked, "{}")?;
@@ -333,14 +306,12 @@ mod tests {
             linked: true,
         };
         assert_eq!(checkout(&linked), Some(expected.clone()));
-        // Nested package roots resolve to their enclosing checkout.
         assert_eq!(checkout(&linked.join("packages/ui")), Some(expected));
         assert_eq!(
             checkout(&main.join("ui")).map(|c| (c.root, c.linked, c.branch)),
             Some((main.clone(), false, Some("main".into())))
         );
 
-        // External checkouts are walked for nested packages from either side.
         let all = BTreeSet::from([main.join("ui"), linked.clone(), linked.join("packages/ui")]);
         let home = root.join("home");
         assert_eq!(scan(&root.join("scan"), &home, 4)?, all);
@@ -373,12 +344,10 @@ mod tests {
         manifest(&main, "{}")?;
         manifest(&other, "{}")?;
 
-        // Back-pointer names another checkout.
         let liar = root.join("outside/liar");
         manifest(&liar, "{}")?;
         link(&main, &liar, "liar", Some(&other.join(".git")))?;
 
-        // Pointer to metadata that does not exist.
         let broken = root.join("outside/broken");
         manifest(&broken, "{}")?;
         fs::write(
@@ -389,12 +358,10 @@ mod tests {
             ),
         )?;
 
-        // Symlinked `.git` is never trusted.
         let sneaky = root.join("outside/sneaky");
         manifest(&sneaky, "{}")?;
         std::os::unix::fs::symlink(main.join(".git/worktrees/liar"), sneaky.join(".git"))?;
 
-        // Relative record naming a directory that is not a checkout.
         let meta = main.join(".git/worktrees/escape");
         fs::create_dir_all(&meta)?;
         fs::write(meta.join("gitdir"), "../../../../outside/../other/.git\n")?;
