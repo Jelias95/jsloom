@@ -33,7 +33,10 @@ pub struct Checkout {
 }
 
 pub fn checkout(path: &Path) -> Option<Checkout> {
-    let path = crate::platform::canonicalize(path).ok()?;
+    checkout_canonical(&crate::platform::canonicalize(path).ok()?)
+}
+
+pub(crate) fn checkout_canonical(path: &Path) -> Option<Checkout> {
     path.ancestors()
         .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())
         .and_then(exact)
@@ -100,7 +103,7 @@ pub fn scan(base: &Path, home: &Path, depth: usize) -> Result<BTreeSet<PathBuf>>
     let mut commons = BTreeSet::new();
     let mut processed = BTreeSet::new();
     let mut walked = BTreeSet::from([base.clone()]);
-    commons.extend(checkout(&base).map(|c| c.common));
+    commons.extend(checkout_canonical(&base).map(|c| c.common));
     walk(&base, home, depth, &mut roots, &mut commons, &mut walked);
     // Track actual visits, not just path prefixes: worktrees may be
     // nested in an otherwise skipped hidden or generated directory.

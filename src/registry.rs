@@ -42,6 +42,72 @@ struct Entry {
     nm_identity: Option<(u64, u64)>,
 }
 
+fn refresh(item: &mut Item, entry: Option<Entry>, common: Option<&Path>, interrupted: bool) {
+    let path = &item.root;
+    let canonical = crate::platform::canonicalize(path).ok();
+    item.checkout = canonical
+        .as_deref()
+        .and_then(crate::discovery::checkout_canonical);
+    if let Some(common) = common
+        && !item.checkout.as_ref().is_some_and(|c| c.common == common)
+    {
+        return;
+    }
+    if canonical.is_none() && missing(path) {
+        item.status = "missing".into();
+        item.detail = "Checkout absent; jsl gc can forget this entry".into();
+    } else if canonical.as_ref() != Some(path) || !path.join("package.json").is_file() {
+        item.status = "changed".into();
+        item.detail = "Project root moved or package.json missing".into();
+    } else {
+        match crate::project::Project::find(path, None) {
+            Ok(project) => {
+                let state = match entry.as_ref() {
+                    _ if interrupted => "interrupted",
+                    Some(e) => match status(e) {
+                        state @ ("active" | "ready (pnp)" | "ready (empty)") => {
+                            match project.stamp(&e.node, &e.manager) {
+                                Ok(stamp) if e.stamp.as_ref() == Some(&stamp) => state,
+                                Ok(_) => "stale",
+                                Err(_) => "unreadable",
+                            }
+                        }
+                        state => state,
+                    },
+                    None if crate::has_install(path) => "unmanaged",
+                    None => "discovered",
+                };
+                item.detail = match &entry {
+                    _ if state == "interrupted" => {
+                        "Run jsl sync to recover the interrupted install".into()
+                    }
+                    Some(e) => format!(
+                        "Last sync: node@{}  {}  ({})",
+                        e.node,
+                        e.manager,
+                        civil_date(e.last_used)
+                    ),
+                    None => "Not managed; run jsl sync or jsl run in this project".into(),
+                };
+                if item.checkout.as_ref().is_some_and(|c| c.linked) {
+                    item.detail.push_str("  |  linked checkout");
+                }
+                item.status = state.into();
+                item.manager = project.manager;
+                item.node = project.node;
+            }
+            Err(err) => {
+                item.status = "invalid".into();
+                item.detail = format!("{err:#}");
+            }
+        }
+    }
+    if let Some(e) = entry {
+        item.installed_node = Some(e.node);
+        item.installed_manager = Some(e.manager);
+    }
+}
+
 impl Registry {
     pub fn open(home: &Path) -> Result<Self> {
         fs::create_dir_all(home)
@@ -358,25 +424,22 @@ impl Registry {
         common: Option<&Path>,
     ) -> Result<Vec<Item>> {
         let now = now_unix();
-        let mut items = Vec::new();
+        let roots = roots.into_iter();
+        let mut items = Vec::with_capacity(roots.size_hint().0);
+        let mut entries = Vec::with_capacity(items.capacity());
+        let snapshot = self.conn.unchecked_transaction()?;
         let interrupted = self
             .conn
             .prepare("SELECT root FROM publications")?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<HashSet<_>>>()?;
         for root in roots {
-            let checkout = crate::discovery::checkout(&root);
-            if let Some(common) = common
-                && !checkout.as_ref().is_some_and(|c| c.common == common)
-            {
-                continue;
-            }
             let entry = self.load_entry(utf8_path(&root)?)?;
-            let mut item = Item {
+            items.push(Item {
                 node: String::new(),
                 manager: String::new(),
-                installed_node: entry.as_ref().map(|e| e.node.clone()),
-                installed_manager: entry.as_ref().map(|e| e.manager.clone()),
+                installed_node: None,
+                installed_manager: None,
                 status: String::new(),
                 last_used: entry
                     .as_ref()
@@ -384,62 +447,26 @@ impl Registry {
                     .unwrap_or_else(|| "never".into()),
                 last_used_unix: entry.as_ref().map(|e| e.last_used),
                 detail: String::new(),
-                checkout,
+                checkout: None,
                 root,
-            };
-            let path = &item.root;
-            if missing(path) {
-                item.status = "missing".into();
-                item.detail = "Checkout absent; jsl gc can forget this entry".into();
-            } else if crate::platform::canonicalize(path).as_ref().ok() != Some(path)
-                || !path.join("package.json").is_file()
-            {
-                item.status = "changed".into();
-                item.detail = "Project root moved or package.json missing".into();
-            } else {
-                match crate::project::Project::find(path, None) {
-                    Ok(project) => {
-                        let state = match entry.as_ref() {
-                            _ if interrupted.contains(utf8_path(path)?) => "interrupted",
-                            Some(e) => match status(e) {
-                                state @ ("active" | "ready (pnp)" | "ready (empty)") => {
-                                    match project.stamp(&e.node, &e.manager) {
-                                        Ok(stamp) if e.stamp.as_ref() == Some(&stamp) => state,
-                                        Ok(_) => "stale",
-                                        Err(_) => "unreadable",
-                                    }
-                                }
-                                state => state,
-                            },
-                            None if crate::has_install(path) => "unmanaged",
-                            None => "discovered",
-                        };
-                        item.detail = match &entry {
-                            _ if state == "interrupted" => {
-                                "Run jsl sync to recover the interrupted install".into()
-                            }
-                            Some(e) => format!(
-                                "Last sync: node@{}  {}  ({})",
-                                e.node,
-                                e.manager,
-                                civil_date(e.last_used)
-                            ),
-                            None => "Not managed; run jsl sync or jsl run in this project".into(),
-                        };
-                        if item.checkout.as_ref().is_some_and(|c| c.linked) {
-                            item.detail.push_str("  |  linked checkout");
-                        }
-                        item.status = state.into();
-                        item.manager = project.manager;
-                        item.node = project.node;
-                    }
-                    Err(err) => {
-                        item.status = "invalid".into();
-                        item.detail = format!("{err:#}");
-                    }
-                }
-            }
-            items.push(item);
+            });
+            entries.push(entry);
+        }
+        snapshot.commit()?;
+
+        let inspect = |(item, entry): (&mut Item, Option<Entry>)| -> Result<()> {
+            let pending = interrupted.contains(utf8_path(&item.root)?);
+            refresh(item, entry, common, pending);
+            Ok(())
+        };
+        let mut rows = items.iter_mut().zip(entries);
+        if rows.len() >= 32 {
+            crate::parallel::for_each(rows, 4, inspect)?;
+        } else {
+            rows.try_for_each(inspect)?;
+        }
+        if let Some(common) = common {
+            items.retain(|item| item.checkout.as_ref().is_some_and(|c| c.common == common));
         }
         Ok(items)
     }

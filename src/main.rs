@@ -7,6 +7,7 @@ mod isolate;
 mod manager;
 mod native;
 mod node;
+mod parallel;
 mod platform;
 mod project;
 mod registry;

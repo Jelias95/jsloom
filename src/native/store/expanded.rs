@@ -286,7 +286,7 @@ pub(super) fn install(
             .iter()
             .filter(|(_, digest)| digest.is_empty())
             .try_for_each(install)?;
-        super::parallel(
+        crate::parallel::for_each(
             index.iter().filter(|(_, digest)| !digest.is_empty()),
             4,
             install,

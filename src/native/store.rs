@@ -257,33 +257,6 @@ fn executables(manifest: &Value, mut install: impl FnMut(&str, &Path) -> Result<
     Ok(())
 }
 
-fn parallel<I: Iterator + Send>(
-    items: I,
-    limit: usize,
-    apply: impl Fn(I::Item) -> Result<()> + Sync,
-) -> Result<()> {
-    let workers = std::thread::available_parallelism()
-        .map_or(2, usize::from)
-        .min(limit);
-    let queue = Mutex::new(Some(items));
-    let worker = || -> Result<()> {
-        loop {
-            let Some(item) = queue.lock().unwrap().as_mut().and_then(Iterator::next) else {
-                return Ok(());
-            };
-            apply(item).inspect_err(|_| *queue.lock().unwrap() = None)?;
-        }
-    };
-    std::thread::scope(|scope| {
-        let jobs: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
-        worker()?;
-        for job in jobs {
-            job.join().expect("install worker panicked")?;
-        }
-        Ok(())
-    })
-}
-
 #[derive(Default)]
 pub(super) struct Options {
     pub offline: bool,
@@ -362,7 +335,7 @@ pub fn materialize(
         }
     } else {
         let collector = Mutex::new(&mut builds);
-        parallel(active.iter().copied(), 8, |path| {
+        crate::parallel::for_each(active.iter().copied(), 8, |path| {
             let manifest = install(path)?;
             if manifest.get("scripts").is_some() {
                 collector.lock().unwrap().collect(path, &manifest)?;
