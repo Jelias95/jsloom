@@ -45,6 +45,10 @@ def cycle(binary, base, system):
         "console.log('checked');\n"
     )
     assert jsl("node", "-v") == f"v{version}"
+    jsl("env")
+    shim = base / "tool home" / "shims" / ("node.exe" if os.name == "nt" else "node")
+    shim_version = subprocess.check_output([shim, "-v"], cwd=app, env=env, text=True)
+    assert shim_version.strip() == f"v{version}"
     jsl("sync")
     source = app / "package-lock.json"
     original = (manifest.read_bytes(), source.read_bytes())
@@ -60,6 +64,15 @@ def cycle(binary, base, system):
     assert json.loads(jsl("doctor", "--json"))["status"] == "ready"
     jsl("sleep", "--apply")
     assert not modules.exists()
+    jsl("prepare", "--offline", "--hardlink")
+    package = modules / "semver" / "package.json"
+    assert package.stat().st_nlink >= 2
+    jsl("sleep", "--apply")
+    assert not modules.exists()
+    jsl("prepare", "--offline")
+    assert package.stat().st_nlink == 1
+    assert jsl("exec", "--no-sync", "semver", "v1.2.3") == "1.2.3"
+    jsl("sleep", "--apply")
     jsl("migrate", "--rollback")
     assert not (app / "jsloom.lock").exists()
     assert "checked" in jsl("run", "check", "two words").splitlines()

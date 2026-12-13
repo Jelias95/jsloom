@@ -71,7 +71,8 @@ fn identity(path: &Path, directory: bool) -> Result<Option<Identity>> {
         io::copy(&mut fs::File::open(path)?, &mut hash)?;
         Some(hash.finalize().into())
     };
-    let (device, inode) = crate::registry::file_identity(path)?;
+    let (device, inode) =
+        crate::registry::identity(path, &meta).context("identifying publication entry")?;
     Ok(Some(Identity {
         device,
         inode,

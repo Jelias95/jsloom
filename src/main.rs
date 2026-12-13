@@ -359,7 +359,7 @@ fn run() -> Result<ExitCode> {
         Action::Sleep { path, apply } => {
             let target = path
                 .as_ref()
-                .map_or_else(|| Ok(cwd.clone()), fs::canonicalize)?;
+                .map_or_else(|| Ok(cwd.clone()), platform::canonicalize)?;
             db.sleep(&Project::find(&target, preferred)?.root, *apply)?;
         }
         Action::Clean {

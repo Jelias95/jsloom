@@ -1,7 +1,8 @@
+#[cfg_attr(windows, path = "node/windows.rs")]
 mod external;
 
 pub fn managed_only() -> bool {
-    external::disabled()
+    std::env::var_os("JSLOOM_MANAGED_ONLY").is_some_and(|value| value == "1")
 }
 
 use anyhow::{Context, Result, bail, ensure};
@@ -44,12 +45,22 @@ impl Entry {
     }
 }
 
-fn target() -> Result<&'static str> {
-    Ok(match std::env::consts::ARCH {
-        "x86_64" => "linux-x64",
-        "aarch64" => "linux-arm64",
-        other => bail!("unsupported architecture: {other}"),
-    })
+struct Distribution {
+    index: &'static str,
+    archive: &'static str,
+}
+
+fn target() -> Result<Distribution> {
+    let (index, archive) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => ("linux-x64", "linux-x64"),
+        ("linux", "aarch64") => ("linux-arm64", "linux-arm64"),
+        ("macos", "x86_64") => ("osx-x64-tar", "darwin-x64"),
+        ("macos", "aarch64") => ("osx-arm64-tar", "darwin-arm64"),
+        ("windows", "x86_64") => ("win-x64-zip", "win-x64"),
+        ("windows", "aarch64") => ("win-arm64-zip", "win-arm64"),
+        (os, arch) => bail!("unsupported Node target: {os}/{arch}"),
+    };
+    Ok(Distribution { index, archive })
 }
 
 fn parse_spec(input: &str) -> Result<Spec> {
@@ -324,10 +335,27 @@ fn runtime_dir(home: &Path, version: &Version) -> PathBuf {
     runtime_root(home).join(version.to_string())
 }
 
+#[cfg(windows)]
+const REQUIRED: &[&str] = &["node.exe", "npm.cmd", "node_modules/npm/bin/npm-cli.js"];
+#[cfg(unix)]
+const REQUIRED: &[&str] = &["node", "npm"];
+
+fn bin_dir(root: &Path) -> PathBuf {
+    if cfg!(windows) {
+        root.to_owned()
+    } else {
+        root.join("bin")
+    }
+}
+
+fn complete(bin: &Path) -> bool {
+    REQUIRED.iter().all(|file| bin.join(file).is_file())
+}
+
 fn installed(home: &Path, version: &Version) -> Option<Node> {
     let dir = runtime_dir(home, version);
-    let bin = dir.join("bin");
-    if !bin.join("node").is_file() || !bin.join("npm").is_file() {
+    let bin = bin_dir(&dir);
+    if !complete(&bin) {
         return None;
     }
     crate::used_runtime(&dir);
@@ -372,10 +400,11 @@ fn lock(home: &Path) -> Result<File> {
 }
 
 fn install(home: &Path, version: &Version, lts: Option<&str>) -> Result<Node> {
-    let target = target()?;
+    let target = target()?.archive;
     let value = version.to_string();
     let base = format!("https://nodejs.org/dist/v{value}");
-    let file = format!("node-v{value}-{target}.tar.gz");
+    let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
+    let file = format!("node-v{value}-{target}.{extension}");
     let runtimes = home.join("runtimes");
     fs::create_dir_all(runtime_root(home))?;
     let staging = tempfile::Builder::new()
@@ -383,7 +412,7 @@ fn install(home: &Path, version: &Version, lts: Option<&str>) -> Result<Node> {
         .tempdir_in(&runtimes)?;
     let tmp = staging.path();
     eprintln!("jsl: installing node v{value} ({target})");
-    let archive = tmp.join("archive.tar.gz");
+    let archive = tmp.join(&file);
     curl(&format!("{base}/{file}"), &archive)?;
     let shasums = tmp.join("SHASUMS256.txt");
     curl(&format!("{base}/SHASUMS256.txt"), &shasums)?;
@@ -394,8 +423,13 @@ fn install(home: &Path, version: &Version, lts: Option<&str>) -> Result<Node> {
         actual == expected,
         "SHA-256 mismatch for {file}: expected {expected}, got {actual}"
     );
-    let status = Command::new("tar")
-        .arg("-xzf")
+    #[cfg(windows)]
+    let tar = PathBuf::from(std::env::var_os("SystemRoot").context("missing SystemRoot")?)
+        .join("System32/tar.exe");
+    #[cfg(unix)]
+    let tar = "tar";
+    let status = Command::new(tar)
+        .arg(if cfg!(windows) { "-xf" } else { "-xzf" })
         .arg(&archive)
         .arg("-C")
         .arg(tmp)
@@ -403,12 +437,10 @@ fn install(home: &Path, version: &Version, lts: Option<&str>) -> Result<Node> {
         .context("running tar")?;
     ensure!(status.success(), "unpacking {file} failed ({status})");
     let unpacked = tmp.join(format!("node-v{value}-{target}"));
-    for binary in ["node", "npm"] {
-        ensure!(
-            unpacked.join("bin").join(binary).is_file(),
-            "{file} did not contain bin/{binary}"
-        );
-    }
+    ensure!(
+        complete(&bin_dir(&unpacked)),
+        "incomplete Node distribution in {file}"
+    );
     let meta = serde_json::json!({ "version": value, "lts": lts });
     fs::write(unpacked.join(".jsloom.json"), serde_json::to_vec(&meta)?)?;
     let dest = runtime_dir(home, version);
@@ -429,7 +461,7 @@ pub fn ensure(home: &Path, spec: &str) -> Result<Node> {
 }
 
 pub fn for_project(home: &Path, spec: &str, allow_install: bool) -> Result<Node> {
-    resolve(home, spec, !external::disabled(), allow_install)
+    resolve(home, spec, !managed_only(), allow_install)
 }
 
 pub fn ensure_managed(home: &Path, spec: &str) -> Result<Node> {
@@ -443,16 +475,20 @@ fn resolve(home: &Path, spec: &str, borrow: bool, allow_install: bool) -> Result
         home.display()
     );
     let parsed = parse_spec(spec)?;
-    let target = target()?;
+    let target = target()?.index;
     if let Some(node) =
         pick(&scan(home), &parsed, target).and_then(|version| installed(home, &version))
     {
         return Ok(node);
     }
-    if borrow && let Some(node) = external::resolve(&parsed) {
+    if borrow && let Some(node) = external::resolve(home, &parsed) {
         return Ok(node);
     }
     ensure!(allow_install, "Node {spec} not installed; run jsl sync");
+    ensure!(
+        !crate::platform::musl_host(),
+        "official Node Linux downloads require glibc; install a matching musl Node with npm and headers"
+    );
     let entries = index(home)?;
     let version = pick(&entries, &parsed, target)
         .with_context(|| format!("no stable Node release matches {spec:?}"))?;
@@ -494,10 +530,12 @@ mod tests {
 
     fn fake_install(home: &Path, version: &str, lts: Option<&str>) -> Result<PathBuf> {
         let dir = home.join("runtimes/node").join(version);
-        let bin = dir.join("bin");
-        fs::create_dir_all(&bin)?;
-        fs::write(bin.join("node"), "")?;
-        fs::write(bin.join("npm"), "")?;
+        let bin = bin_dir(&dir);
+        for file in REQUIRED {
+            let path = bin.join(file);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, "")?;
+        }
         fs::write(
             dir.join(".jsloom.json"),
             serde_json::json!({ "version": version, "lts": lts }).to_string(),

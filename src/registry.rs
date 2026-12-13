@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, Metadata};
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -695,33 +695,23 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     })
 }
 
-/// A stable `(volume, file)` pair. Unix uses `(st_dev, st_ino)`; Windows
-/// uses the volume serial number and file index reported by `file-id`.
-pub(crate) fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = fs::metadata(path)?;
-        Ok((meta.dev(), meta.ino()))
-    }
-    #[cfg(windows)]
-    {
-        use file_id::FileId;
-        Ok(match file_id::get_file_id(path)? {
-            FileId::LowRes {
-                volume_serial_number,
-                file_index,
-            } => (u64::from(volume_serial_number), file_index),
-            FileId::HighRes {
-                volume_serial_number,
-                file_id,
-            } => (volume_serial_number, fold_u128(file_id)),
-            FileId::Inode {
-                device_id,
-                inode_number,
-            } => (device_id, inode_number),
-        })
-    }
+#[cfg(windows)]
+fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use file_id::FileId;
+    Ok(match file_id::get_file_id(path)? {
+        FileId::LowRes {
+            volume_serial_number,
+            file_index,
+        } => (u64::from(volume_serial_number), file_index),
+        FileId::HighRes {
+            volume_serial_number,
+            file_id,
+        } => (volume_serial_number, fold_u128(file_id)),
+        FileId::Inode {
+            device_id,
+            inode_number,
+        } => (device_id, inode_number),
+    })
 }
 
 /// A `FileId` may be 128 bits; the journal stores numbers, so fold it.
@@ -732,7 +722,7 @@ fn fold_u128(value: u128) -> u64 {
     low ^ high.rotate_left(17)
 }
 
-fn identity(path: &Path, meta: &Metadata) -> Option<(u64, u64)> {
+pub(crate) fn identity(path: &Path, meta: &Metadata) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -830,7 +820,11 @@ fn status(entry: &Entry) -> &'static str {
     }
     let nm = root.join("node_modules");
     match real_dir_metadata(&nm) {
-        Some(meta) if entry.nm_identity == identity(&nm, &meta) && marked(root) => {
+        Some(meta)
+            if entry.nm_identity.is_some()
+                && entry.nm_identity == identity(&nm, &meta)
+                && marked(root) =>
+        {
             if entry.stamp.is_some() {
                 "active"
             } else {
