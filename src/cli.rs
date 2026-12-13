@@ -41,6 +41,28 @@ pub enum Action {
         #[arg(long)]
         native: bool,
     },
+    /// Prepare a locked checkout from verified packages without migrating or running hooks.
+    Prepare {
+        /// Require installed tools and cached packages.
+        #[arg(long)]
+        offline: bool,
+        /// Share read-only inodes (trusted checkouts on one filesystem only).
+        #[arg(long)]
+        hardlink: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a script in a disposable Git snapshot. Not a security sandbox.
+    Isolate {
+        #[arg(long = "ref", default_value = "HEAD")]
+        revision: String,
+        /// Require installed tools and cached packages (does not restrict the script).
+        #[arg(long)]
+        offline: bool,
+        script: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
     /// Import a locked dependency graph without rewriting the original files.
     Migrate {
         #[arg(long)]

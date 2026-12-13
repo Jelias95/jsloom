@@ -52,7 +52,8 @@ impl Registry {
         let conn = Connection::open(home.join(DB_NAME))
             .with_context(|| format!("opening registry in {}", home.display()))?;
         conn.busy_timeout(Duration::from_secs(10))?;
-        if conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? >= 2 {
+        let schema = || conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0));
+        if schema()? >= 3 {
             return Ok(Self { home, conn });
         }
         // Serialise first use across multiple agents. SQLite's initial WAL
@@ -60,6 +61,9 @@ impl Registry {
         let init = fs::File::open(&home)?;
         init.lock()?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        if schema()? >= 3 {
+            return Ok(Self { home, conn });
+        }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS projects (
                 root        TEXT PRIMARY KEY NOT NULL,
@@ -79,7 +83,10 @@ impl Registry {
              CREATE TABLE IF NOT EXISTS publications (
                  root TEXT PRIMARY KEY, journal BLOB NOT NULL
              ) WITHOUT ROWID;
-             PRAGMA user_version = 2;",
+             BEGIN IMMEDIATE;
+             ALTER TABLE projects ADD COLUMN prepared TEXT;
+             PRAGMA user_version = 3;
+             COMMIT;",
         )?;
         Ok(Self { home, conn })
     }
@@ -132,6 +139,29 @@ impl Registry {
     }
 
     pub fn record(&self, root: &Path, node: &str, manager: &str, stamp: &str) -> Result<()> {
+        self.record_prepared(root, node, manager, stamp, None)
+    }
+
+    pub fn prepared(&self, root: &Path) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT prepared FROM projects WHERE root = ?1 AND stamp IS NOT NULL",
+                [utf8_path(root)?],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn record_prepared(
+        &self,
+        root: &Path,
+        node: &str,
+        manager: &str,
+        stamp: &str,
+        key: Option<&str>,
+    ) -> Result<()> {
         let root = fs::canonicalize(root)
             .with_context(|| format!("resolving project root {}", root.display()))?;
         let meta = real_dir_metadata(&root)
@@ -153,12 +183,13 @@ impl Registry {
             .execute(
                 "INSERT INTO projects
                  (root, node, manager, stamp, last_used, synced,
-                  root_dev, root_ino, nm_dev, nm_ino)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                  root_dev, root_ino, nm_dev, nm_ino, prepared)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(root) DO UPDATE SET
                  node = excluded.node,
                  manager = excluded.manager,
                  stamp = excluded.stamp,
+                 prepared = excluded.prepared,
                  last_used = excluded.last_used,
                  synced = excluded.synced,
                  root_dev = excluded.root_dev,
@@ -175,7 +206,8 @@ impl Registry {
                     meta.dev() as i64,
                     meta.ino() as i64,
                     nm_dev,
-                    nm_ino
+                    nm_ino,
+                    key,
                 ],
             )
             .context("recording project in registry")?;

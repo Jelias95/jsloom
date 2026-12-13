@@ -4,6 +4,7 @@ mod install;
 pub(crate) mod local;
 mod migrate;
 mod pnpm;
+pub(crate) mod prepare;
 mod publication;
 mod resolve;
 mod store;

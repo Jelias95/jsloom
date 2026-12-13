@@ -136,6 +136,7 @@ fn provision(
             "--no-fund",
             "--loglevel=error",
         ])
+        .stdout(std::process::Stdio::null())
         .status()?;
     check(status, &format!("installing {source}"))?;
     let bins = tmp.join("node_modules/.bin");
@@ -164,7 +165,77 @@ pub struct Manager {
     pub id: String,
 }
 
+fn bun_version(home: &Path, path: &Path) -> Option<String> {
+    use std::{io::Write, os::unix::fs::MetadataExt};
+    let meta = path.metadata().ok()?;
+    let key = format!(
+        "{}:{}:{}:{}",
+        meta.dev(),
+        meta.ino(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    );
+    let cache = home.join("bun-version");
+    if let Ok(saved) = fs::read_to_string(&cache)
+        && let Some((id, version)) = saved.split_once(' ')
+        && id == key
+    {
+        return Some(version.into());
+    }
+    let result = Command::new(path)
+        .current_dir("/")
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    let version = std::str::from_utf8(&result.stdout).ok()?.trim();
+    if let Ok(mut temp) = tempfile::NamedTempFile::new_in(home)
+        && write!(temp, "{key} {version}").is_ok()
+    {
+        let _ = temp.persist(cache);
+    }
+    Some(version.into())
+}
+
 impl Manager {
+    pub fn installed_bun(home: &Path, spec: &str) -> Option<Self> {
+        if crate::node::managed_only() {
+            return None;
+        }
+        let pin = spec.strip_prefix("bun@")?;
+        if pin.is_empty()
+            || pin.len() >= 80
+            || !pin.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        {
+            return None;
+        }
+        let bin = env::var_os("BUN_INSTALL")
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".bun")))?
+            .join("bin");
+        let executable = bin.join("bun");
+        if !bin.is_absolute()
+            || !executable.is_file()
+            || executable.canonicalize().ok()? == env::current_exe().ok()?
+        {
+            return None;
+        }
+        let version = bun_version(home, &executable)?;
+        if !node_semver::Range::parse(pin)
+            .ok()?
+            .satisfies(&node_semver::Version::parse(&version).ok()?)
+        {
+            return None;
+        }
+        Some(Self {
+            name: "bun".into(),
+            id: format!("bun@{version}"),
+            bin,
+        })
+    }
+
     pub fn ensure(home: &Path, node: &Node, spec: &str) -> Result<Self> {
         Self::for_project(home, node, spec, true)
     }

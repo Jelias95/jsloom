@@ -26,7 +26,7 @@ First check `type -a jsl`: an unrelated linter uses the same command. Download t
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   cd "$tmp"
-  release=https://github.com/Jelias95/jsloom/releases/download/v2.0.1
+  release=https://github.com/Jelias95/jsloom/releases/download/v2.1.0
   curl -fLO "$release/jsl-linux-x86_64"
   curl -fLO "$release/SHA256SUMS"
   sha256sum -c SHA256SUMS
@@ -36,7 +36,7 @@ export PATH="$HOME/.local/bin:$PATH"
 jsl --version
 ```
 
-Expect `jsl 2.0.1`.
+Expect `jsl 2.1.0`.
 
 **From source:** in this repository, run `cargo install --locked --path .` with Rust 1.89+ and a C compiler for bundled SQLite. Put Cargo's bin directory on `PATH`. Linux arm64 is untested.
 
@@ -113,6 +113,32 @@ jsl -C ../feature doctor --json && jsl -C ../feature run --no-sync test
 
 Concurrent launches serialize preparation, then run together. Dependency edits, installs and sleep need exclusive access. Use separate worktrees for agents writing to the same build outputs. Programs started outside JSLoom or closing inherited lock descriptors aren't protected.
 
+### Prepare a worktree without migrating
+
+```sh
+jsl -C ../feature prepare --json
+jsl -C ../feature run --no-sync test
+jsl -C ../second prepare --offline   # Same store, no downloads
+```
+
+`prepare` uses JSLoom's installer for a full development install from an existing [supported lock](#migrate-an-existing-project). It leaves the original manifest and lock alone, adds no tracked files and keeps the project's script runner. Unlike `sync`, this builds a Node-compatible layout, not necessarily your manager's exact layout. Use `sync` for workspaces, local links, custom configuration, production installs or dependencies requiring install hooks. `prepare` refuses unsupported inputs instead of silently switching installers.
+
+`state: "prepared"` means JSLoom published a tree; `"current"` means it reused one. The `key` identifies the normalized locked graph, platform, selected tools and sharing mode. Run `prepare` again after changing branches. Script-only changes can reuse a managed tree. A current tree is **not** a file-by-file audit of local edits. For a clean run use `isolate`.
+
+Packages are expanded once per integrity digest across projects and lock formats. Fresh installs verify the expanded files while copying or cloning them. Use `prepare --hardlink` **only for trusted worktrees** on the same filesystem. Changing shared files can damage other installs. Plain `prepare` switches back to private files. `--offline` requires installed tools and cached packages.
+
+### Test a commit without creating a worktree
+
+```sh
+jsl isolate test                         # HEAD, excluding uncommitted edits
+jsl isolate --ref main --offline test    # Local revision; no fetch
+jsl isolate --ref HEAD~1 test -- --watch
+```
+
+`isolate` uses `git archive`, prepares private dependencies under `$JSLOOM_HOME/sessions`, sets `JSLOOM_COMMIT`, runs the script, returns its exit status and removes the snapshot even on script failure. It uses the same lock restrictions as `prepare`. Git archive attributes apply; Git metadata and submodule contents are unavailable. Symlinks and tracked `node_modules` are rejected. Use a real worktree for projects that need them.
+
+**Not a sandbox:** only run trusted commits. Scripts inherit your user permissions, environment and network access even with `--offline`. After a forced termination, preview `jsl gc` and use `jsl gc --apply` when idle to remove leftover snapshots.
+
 ## Tool selection
 
 **Node**, in priority order: `devEngines.runtime` or `engines.runtime` for Node, `.node-version`, `.nvmrc`, `volta.node`, ancestor version files up to the Git boundary, `engines.node`, then `lts/*`. An exact pin is the reproducible choice.
@@ -120,6 +146,8 @@ Concurrent launches serialize preparation, then run together. Dependency edits, 
 JSLoom prefers a matching managed Node, then a compatible official distribution under fnm, nvm, `/usr/local` or `/usr`. It checks release headers and bundled npm rather than executing `PATH` shims. Borrowed installs aren't copied or collected. Set `JSLOOM_MANAGED_ONLY=1` to opt out. Missing Node distributions are downloaded and verified against the official SHA-256 manifest over HTTPS.
 
 **Manager:** `jsloom.lock` selects native mode. Otherwise JSLoom reads `packageManager` and the manager lockfile. Conflicting signals stop the command. `--manager` is for unpinned projects. Without a signal, existing projects use bundled npm. Unpinned pnpm uses 10, Bun uses 1, and Yarn uses 1 or 4 based on configuration. Manager pins must be numeric, not URLs. Deno is install-only.
+
+For Bun projects, `prepare`, `isolate`, `sync`, `run` and `exec` can reuse a compatible Bun from `$BUN_INSTALL/bin` or `~/.bun/bin` without provisioning Node. Explicit Node requirements are still honored. Checksum pins and `JSLOOM_MANAGED_ONLY=1` use managed tooling.
 
 **Lockfile writes:** a fresh locked npm checkout uses `npm ci`. An existing npm install uses `npm install`, which can update its lockfile. Other locked managers use frozen or immutable mode. `--locked` is a native flag, not a way to change npm's behavior.
 
@@ -229,7 +257,7 @@ Some npm tarballs contain both `package/./dist/index.js` and `package/dist/index
 
 **Cleanup:** review the preview before adding `--apply`. Sleep removes everything inside the registered root `node_modules`, including manual edits. It requires a matching directory identity, marker and lockfile. It skips PnP and leaves nested workspace installs alone. The next normal run restores dependencies, subject to build approval. Activity outside JSLoom isn't tracked.
 
-GC has a 30-day grace period. It protects selected and explicitly kept runtimes, doesn't prune the native store or external manager stores, and never removes Git metadata or live worktrees. Collection requires exclusive access.
+GC gives runtimes and caches a 30-day grace period. It protects selected and explicitly kept runtimes, doesn't prune the native store or external manager stores, and never removes Git metadata or live worktrees. Abandoned disposable snapshots have no grace period. Collection requires exclusive access.
 
 ### Dashboard keys
 

@@ -92,7 +92,7 @@ fn bun(bytes: &[u8]) -> Result<Packages> {
     Ok(packages)
 }
 
-fn import(root: &Path, manifest: &Value) -> Result<Lock> {
+pub(super) fn import(root: &Path, manifest: &Value) -> Result<Lock> {
     let mut files = crate::project::LOCKS
         .iter()
         .map(|(file, _)| *file)
@@ -157,8 +157,7 @@ pub fn migrate(
             &original.packages,
             &active,
             stage.path(),
-            false,
-            false,
+            super::store::Options::default(),
         )?;
         ensure!(
             super::manifest(root)? == manifest

@@ -153,8 +153,11 @@ pub fn sync(
         &lock.packages,
         &active,
         stage,
-        offline,
-        hardlink,
+        store::Options {
+            offline,
+            hardlink,
+            reuse: false,
+        },
     )?;
     builds.collect("", &data)?;
     builds.authorize(action.builds(), hardlink, offline)?;

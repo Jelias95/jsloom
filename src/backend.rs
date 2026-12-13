@@ -20,21 +20,29 @@ enum Backend {
 }
 
 impl Backend {
-    fn select(home: &Path, node: &Node, project: &Project, allow_install: bool) -> Result<Self> {
+    fn select(home: &Path, project: &Project, allow_install: bool) -> Result<(Node, Self)> {
         let native = project.manager == native::NAME;
         ensure!(
             native == project.root.join(native::LOCK).try_exists()?,
             "backend changed during preparation; retry"
         );
+        if let Some(bun) = Manager::installed_bun(home, &project.manager) {
+            let runtime = if project.node_declared {
+                node::for_project(home, &project.node, allow_install)?
+            } else {
+                Node {
+                    bin: bun.bin.clone(),
+                    version: "none".into(),
+                }
+            };
+            return Ok((runtime, Self::Compatibility(bun)));
+        }
+        let node = node::for_project(home, &project.node, allow_install)?;
         if native {
-            Ok(Self::Native)
+            Ok((node, Self::Native))
         } else {
-            Ok(Self::Compatibility(Manager::for_project(
-                home,
-                node,
-                &project.manager,
-                allow_install,
-            )?))
+            let pm = Manager::for_project(home, &node, &project.manager, allow_install)?;
+            Ok((node, Self::Compatibility(pm)))
         }
     }
 
@@ -57,7 +65,8 @@ impl Backend {
                 script: Some(script),
                 args,
                 ..
-            } => match self {
+            }
+            | Action::Isolate { script, args, .. } => match self {
                 Self::Native => native::run(home, node, project, script, args),
                 Self::Compatibility(pm) => pm.run(home, node, &project.package, script, args),
             },
@@ -71,6 +80,27 @@ impl Backend {
             _ => unreachable!(),
         }
     }
+}
+
+pub fn isolated(home: &Path, project: &Project, action: &Action) -> Result<Command> {
+    let Action::Isolate {
+        offline, script, ..
+    } = action
+    else {
+        unreachable!()
+    };
+    project.script(script)?;
+    let (node, backend) = Backend::select(home, project, !offline)?;
+    native::prepare::Preparation {
+        home,
+        project,
+        runtime: &node.version,
+        manager: backend.id(),
+        offline: *offline,
+        hardlink: false,
+    }
+    .apply(None, false)?;
+    backend.launch(home, &node, project, action)
 }
 
 pub fn execute(
@@ -89,8 +119,9 @@ pub fn execute(
     }
     let root = &project.root;
     let launch = matches!(action, Action::Run { .. } | Action::Exec { .. });
-    let guard = ProjectGuard::acquire(home, root, launch)?;
-    if matches!(action, Action::Sync { .. }) {
+    let preparing = matches!(action, Action::Prepare { .. });
+    let guard = ProjectGuard::acquire(home, root, launch || preparing)?;
+    if preparing || matches!(action, Action::Sync { .. }) {
         if let Some(journal) = db.pending(root)? {
             guard.exclusive(root)?;
             native::recover(root, &db, &journal)?;
@@ -123,9 +154,26 @@ pub fn execute(
         Action::Run { no_sync: true, .. }
             | Action::Exec { no_sync: true, .. }
             | Action::Sync { offline: true, .. }
+            | Action::Prepare { offline: true, .. }
     );
-    let node = node::for_project(home, &project.node, allow_install)?;
-    let backend = Backend::select(home, &node, project, allow_install)?;
+    let (node, backend) = Backend::select(home, project, allow_install)?;
+    if let Action::Prepare {
+        offline,
+        hardlink,
+        json,
+    } = action
+    {
+        native::prepare::Preparation {
+            home,
+            project,
+            runtime: &node.version,
+            manager: backend.id(),
+            offline: *offline,
+            hardlink: *hardlink,
+        }
+        .apply(Some((&db, &guard)), *json)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let warm = launch && db.current(root, &project.stamp(&node.version, backend.id())?)?;
     if !warm {
         ensure!(

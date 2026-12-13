@@ -21,6 +21,7 @@ pub struct Project {
     pub root: PathBuf,
     pub package: PathBuf,
     pub node: String,
+    pub node_declared: bool,
     pub manager: String,
     members: Members,
     local_specs: Vec<(String, String)>,
@@ -236,13 +237,13 @@ impl Project {
                 break;
             }
         }
-        let node = node
-            .or_else(|| {
-                data.pointer("/engines/node")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "lts/*".into());
+        let node = node.or_else(|| {
+            data.pointer("/engines/node")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        let node_declared = node.is_some();
+        let node = node.unwrap_or_else(|| "lts/*".into());
         let manager = manager(root, data, preferred)?;
         let local_specs = if manager == crate::native::NAME {
             crate::native::local::specs(data)
@@ -253,6 +254,7 @@ impl Project {
             root: root.into(),
             package: package.into(),
             node,
+            node_declared,
             manager,
             local_specs,
             members,

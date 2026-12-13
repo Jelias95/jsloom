@@ -3,6 +3,7 @@ mod cli;
 mod dashboard;
 mod discovery;
 mod gc;
+mod isolate;
 mod manager;
 mod native;
 mod node;
@@ -77,7 +78,11 @@ fn inspect(db: &Registry, project: &Project, doctor: bool, machine: bool) -> Res
         project.manager
     );
     if let Some((node, pm)) = previous {
-        println!("  last sync: node@{node} {pm}");
+        if node == "none" {
+            println!("  last sync: {pm} (no Node requested)");
+        } else {
+            println!("  last sync: node@{node} {pm}");
+        }
     }
     ensure!(!doctor || state == "ready", "{state}; run jsl sync");
     Ok(())
@@ -215,6 +220,9 @@ fn run() -> Result<ExitCode> {
         _ => (),
     }
     let usage = lease(&home, matches!(action, Action::Gc { apply: true }))?;
+    if let Action::Isolate { revision, .. } = &action {
+        return isolate::run(&home, &cwd, preferred, revision, &action, &usage);
+    }
     let db = Registry::open(&home)?;
     match &action {
         Action::Scan { path, depth, json } => {
@@ -236,6 +244,7 @@ fn run() -> Result<ExitCode> {
         Action::Gc { apply } => {
             discovery::abandoned(&db.inventory_roots()?)?;
             gc::collect(&home, &db, *apply)?;
+            isolate::collect(&home, *apply)?;
             db.clean(true, None, *apply)?;
         }
         Action::Init { native } => {

@@ -1,11 +1,13 @@
 """Offline end-to-end tests using local npm-format tarballs and real Node."""
 
 import base64
+import concurrent.futures
 import hashlib
 import io
 import json
 import shutil
 import sqlite3
+import subprocess
 import tarfile
 import unittest
 
@@ -67,6 +69,102 @@ class NativeTests(ProjectCase):
         )
         self.manifest.write_text(json.dumps({**root, "scripts": {"test": "hello"}}))
         return cached
+
+    def test_parallel_prepare_reuses_verified_files_not_checkout_mutations(self):
+        archive = self.fixture()
+        other = self.base / "second"
+        shutil.copytree(self.app, other)
+
+        def prepare(path):
+            return json.loads(
+                self.jsl("prepare", "--offline", "--json", cwd=path).stdout
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            reports = list(pool.map(prepare, [self.app] * 6))
+        self.assertEqual(sum(r["state"] == "prepared" for r in reports), 1)
+        self.assertFalse(self.lock.exists())
+        tool = self.modules / "@sample/tool/cli.cjs"
+        tool.write_text("broken")
+        archive.unlink()
+        self.assertEqual(prepare(other)["key"], reports[0]["key"])
+        self.assertFalse(tool.samefile(other / "node_modules/@sample/tool/cli.cjs"))
+        self.assertEqual(
+            self.jsl("exec", "--no-sync", "hello", cwd=other).stdout.strip(), "[]"
+        )
+        self.jsl("prepare", "--offline", "--hardlink")
+        self.assertFalse(tool.stat().st_mode & 0o222)
+        self.assertEqual(prepare(self.app)["state"], "prepared")
+        self.assertTrue(tool.stat().st_mode & 0o200)
+
+    def test_large_package_detects_changed_cache_before_replacing_tree(self):
+        self.fixture(extra={f"dir/{i}": str(i) for i in range(300)})
+        self.jsl("prepare", "--offline", "--hardlink")
+        target = self.modules / "@sample/tool/dir/299"
+        target.chmod(0o644)
+        target.write_text("damaged")
+        target.chmod(0o444)
+        self.assertIn(
+            "integrity mismatch", self.jsl("prepare", "--offline", code=1).stderr
+        )
+        self.assertEqual(target.read_text(), "damaged")
+
+    def test_prepare_keeps_script_only_branch_and_rejects_stale_or_unsafe_inputs(self):
+        self.fixture()
+        self.jsl("prepare", "--offline")
+        identity = self.modules.stat().st_ino
+        data = json.loads(self.manifest.read_text())
+        data["scripts"]["check"] = "hello branch"
+        self.manifest.write_text(json.dumps(data))
+        self.jsl("prepare", "--offline")
+        self.assertEqual(identity, self.modules.stat().st_ino)
+        self.assertIn("branch", self.jsl("run", "--no-sync", "check").stdout)
+        data["dependencies"]["@sample/tool"] = "^2"
+        self.manifest.write_text(json.dumps(data))
+        self.jsl("prepare", "--offline", code=1)
+        self.fixture(scripts={"postinstall": "touch bad"})
+        self.jsl("prepare", "--offline", code=1)
+        self.assertEqual(identity, self.modules.stat().st_ino)
+        self.assertFalse((self.app / "bad").exists())
+
+    def test_isolate_runs_only_committed_files_and_cleans_failed_sessions(self):
+        self.fixture()
+        self.jsl("migrate")
+        data = json.loads(self.manifest.read_text())
+        data["scripts"]["fail"] = "touch result; exit 19"
+        self.manifest.write_text(json.dumps(data))
+
+        def git(*args, body=b""):
+            return subprocess.check_output(
+                ["git", *args], cwd=self.app, input=body
+            ).strip()
+
+        git("init", "-q")
+        tree = b""
+        for path in self.app.iterdir():
+            if path.is_file():
+                oid = git("hash-object", "-w", "--stdin", body=path.read_bytes())
+                tree += b"100644 blob " + oid + b"\t" + path.name.encode() + b"\n"
+        revision = git(
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit-tree",
+            git("mktree", body=tree),
+            "-m",
+            "snapshot",
+        )
+        git("update-ref", "HEAD", revision)
+        self.manifest.write_text("invalid uncommitted change")
+        self.assertEqual(
+            json.loads(self.jsl("isolate", "--offline", "test", "--", "a b").stdout),
+            ["a b"],
+        )
+        self.jsl("isolate", "--offline", "--ref", revision.decode(), "fail", code=19)
+        self.assertFalse((self.app / "result").exists())
+        self.assertFalse(self.modules.exists())
+        self.assertEqual(list((self.home / "sessions").iterdir()), [])
 
     def test_scoped_directory_link_tracks_source_and_manifest_drift(self):
         target = self.base / "local lib"
@@ -230,7 +328,9 @@ class NativeTests(ProjectCase):
         self.assertEqual(plan["packages"], 1)
         self.assertEqual(before, {f: f.read_bytes() for f in self.app.iterdir()})
         self.jsl("migrate")
-        self.assertEqual(json.loads(self.jsl("info", "--json").stdout)["manager"], "jsloom")
+        self.assertEqual(
+            json.loads(self.jsl("info", "--json").stdout)["manager"], "jsloom"
+        )
         args = ["a b", "--flag", "$(echo nope)", "it's fine"]
         self.assertEqual(json.loads(self.jsl("run", "test", "--", *args).stdout), args)
         self.assertEqual(
@@ -245,7 +345,9 @@ class NativeTests(ProjectCase):
         self.assertTrue(self.lock.exists())
         self.jsl("migrate", "--rollback")
         self.assertFalse(self.lock.exists())
-        self.assertEqual(json.loads(self.jsl("info", "--json").stdout)["manager"], "npm")
+        self.assertEqual(
+            json.loads(self.jsl("info", "--json").stdout)["manager"], "npm"
+        )
         self.assertEqual(before, {f: f.read_bytes() for f in before})
 
     def test_worktrees_share_only_on_request_and_reject_damaged_content(self):
@@ -281,7 +383,9 @@ class NativeTests(ProjectCase):
                 "BEGIN SELECT RAISE(ABORT, 'cannot commit'); END"
             )
         db.close()
-        self.assertIn("cannot commit", self.jsl("remove", "@sample/tool", code=1).stderr)
+        self.assertIn(
+            "cannot commit", self.jsl("remove", "@sample/tool", code=1).stderr
+        )
         self.assertEqual(before, {file: file.read_bytes() for file in before})
         self.assertEqual(self.jsl("exec", "--no-sync", "hello").stdout.strip(), "[]")
 
@@ -364,13 +468,17 @@ class NativeTests(ProjectCase):
             with self.subTest(flags=flags):
                 self.jsl("sync", "--offline", *flags)
                 self.assertEqual(
-                    self.jsl("node", "-p", "require('@sample/tool/dist')").stdout.strip(),
+                    self.jsl(
+                        "node", "-p", "require('@sample/tool/dist')"
+                    ).stdout.strip(),
                     "42",
                 )
 
     def test_conflicting_dot_aliases_do_not_publish(self):
         prefix = "x" * 8192
-        self.fixture(extra={"dist/index.js": prefix + "a", "./dist/index.js": prefix + "b"})
+        self.fixture(
+            extra={"dist/index.js": prefix + "a", "./dist/index.js": prefix + "b"}
+        )
         result = self.jsl("migrate", "--verify", code=1)
         self.assertIn("conflicting archive entry", result.stderr)
         self.assertFalse(self.lock.exists())

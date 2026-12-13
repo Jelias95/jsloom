@@ -234,20 +234,53 @@ fn executables(manifest: &Value, mut install: impl FnMut(&str, &Path) -> Result<
     Ok(())
 }
 
+fn parallel<I: Iterator + Send>(
+    items: I,
+    apply: impl Fn(I::Item) -> Result<()> + Sync,
+) -> Result<()> {
+    let workers = std::thread::available_parallelism()
+        .map_or(2, usize::from)
+        .min(8);
+    let queue = Mutex::new(Some(items));
+    let worker = || -> Result<()> {
+        loop {
+            let Some(item) = queue.lock().unwrap().as_mut().and_then(Iterator::next) else {
+                return Ok(());
+            };
+            apply(item).inspect_err(|_| *queue.lock().unwrap() = None)?;
+        }
+    };
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
+        worker()?;
+        for job in jobs {
+            job.join().expect("install worker panicked")?;
+        }
+        Ok(())
+    })
+}
+
+#[derive(Default)]
+pub(super) struct Options {
+    pub offline: bool,
+    pub hardlink: bool,
+    pub reuse: bool,
+}
+
 pub fn materialize(
     home: &Path,
     root: &Path,
     packages: &Packages,
     active: &BTreeSet<&str>,
     stage: &Path,
-    offline: bool,
-    hardlink: bool,
+    options: Options,
 ) -> Result<Plan> {
     fs::create_dir(stage.join("node_modules"))?;
     if active.is_empty() {
         return Ok(Plan::default());
     }
-    let mode = expanded::Mode::select(home, stage, hardlink)?;
+    let mode = expanded::Mode::select(home, stage, &options)?;
+    let parallel_packages = active.len() >= 8;
     let bins = Mutex::new(Vec::new());
     let install = |path: &str| -> Result<Value> {
         let record = &packages[path];
@@ -272,9 +305,15 @@ pub fn materialize(
         }
         let real = record["name"].as_str().unwrap_or(name);
         let artifact = source(real, record)?;
-        let file = artifact.open(home, offline)?;
-        let manifest = expanded::install(&artifact, file, home, &stage.join(path), mode)
-            .with_context(|| format!("extracting {path}"))?;
+        let manifest = expanded::install(
+            &artifact,
+            home,
+            &stage.join(path),
+            mode,
+            &options,
+            !parallel_packages,
+        )
+        .with_context(|| format!("extracting {path}"))?;
         ensure!(
             manifest["name"] == real && manifest["version"] == record["version"],
             "tarball identity mismatch for {path}"
@@ -298,36 +337,16 @@ pub fn materialize(
         Ok(manifest)
     };
     let mut builds = Plan::default();
-    if active.len() < 8 {
+    if !parallel_packages {
         for &path in active {
             builds.collect(path, &install(path)?)?;
         }
     } else {
-        let workers = std::thread::available_parallelism()
-            .map_or(2, usize::from)
-            .min(8);
-        let queue = Mutex::new(Some(active.iter().copied()));
         let collector = Mutex::new(&mut builds);
-        std::thread::scope(|scope| -> Result<()> {
-            let mut jobs = Vec::with_capacity(workers);
-            for _ in 0..workers {
-                jobs.push(scope.spawn(|| -> Result<()> {
-                    loop {
-                        let Some(path) = queue.lock().unwrap().as_mut().and_then(Iterator::next)
-                        else {
-                            return Ok(());
-                        };
-                        let manifest = install(path).inspect_err(|_| {
-                            *queue.lock().unwrap() = None;
-                        })?;
-                        if manifest.get("scripts").is_some() {
-                            collector.lock().unwrap().collect(path, &manifest)?;
-                        }
-                    }
-                }));
-            }
-            for job in jobs {
-                job.join().expect("package worker panicked")?;
+        parallel(active.iter().copied(), |path| {
+            let manifest = install(path)?;
+            if manifest.get("scripts").is_some() {
+                collector.lock().unwrap().collect(path, &manifest)?;
             }
             Ok(())
         })?;

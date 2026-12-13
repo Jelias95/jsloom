@@ -1,5 +1,9 @@
 mod external;
 
+pub fn managed_only() -> bool {
+    external::disabled()
+}
+
 use anyhow::{Context, Result, bail, ensure};
 use node_semver::{Range, Version};
 use serde_json::Value;

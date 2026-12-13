@@ -1,4 +1,4 @@
-use super::{Artifact, extract, relative};
+use super::{Artifact, Options, extract, relative};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::ioctl_ficlone;
 use serde_json::Value;
@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io,
-    os::unix::fs::PermissionsExt,
+    io::{self, Read, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -15,13 +15,14 @@ use walkdir::WalkDir;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
     Copy,
+    Private,
     Clone,
     Hardlink,
 }
 
 impl Mode {
-    pub(super) fn select(home: &Path, stage: &Path, hardlink: bool) -> Result<Self> {
-        if hardlink {
+    pub(super) fn select(home: &Path, stage: &Path, options: &Options) -> Result<Self> {
+        if options.hardlink {
             return Ok(Self::Hardlink);
         }
         let store = home.join("store");
@@ -30,6 +31,8 @@ impl Mode {
         let dest = tempfile::tempfile_in(stage)?;
         Ok(if ioctl_ficlone(dest, src).is_ok() {
             Self::Clone
+        } else if options.reuse {
+            Self::Private
         } else {
             Self::Copy
         })
@@ -44,7 +47,16 @@ fn checksum(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn unpack(archive: File, cache: &Path) -> Result<Index> {
+fn unpack(cache: &Path, archive: impl FnOnce() -> Result<File>) -> Result<Index> {
+    let cached = || -> Result<Index> {
+        ensure!(cache.symlink_metadata()?.is_dir(), "invalid expanded cache");
+        Ok(serde_json::from_slice(&fs::read(
+            cache.join("index.json"),
+        )?)?)
+    };
+    if cache.try_exists()? {
+        return cached();
+    }
     let parent = cache.parent().context("missing store directory")?;
     fs::create_dir_all(parent)?;
     let lock = File::options()
@@ -54,14 +66,11 @@ fn unpack(archive: File, cache: &Path) -> Result<Index> {
         .open(cache.with_extension("lock"))?;
     lock.lock()?;
     if cache.try_exists()? {
-        ensure!(cache.symlink_metadata()?.is_dir(), "invalid expanded cache");
-        return Ok(serde_json::from_slice(&fs::read(
-            cache.join("index.json"),
-        )?)?);
+        return cached();
     }
     let temp = tempfile::tempdir_in(parent)?;
     let src = temp.path().join("files");
-    let manifest = extract(archive, &src)?;
+    let manifest = extract(archive()?, &src)?;
     super::executables(&manifest, |_, file| {
         let target = src.join(file);
         ensure!(target.is_file(), "missing executable {file:?}");
@@ -89,49 +98,98 @@ fn unpack(archive: File, cache: &Path) -> Result<Index> {
     Ok(index)
 }
 
+fn private_copy(input: &Path, target: &Path, permissions: u32) -> Result<String> {
+    let mut src = File::open(input)?;
+    let mut dst = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(permissions)
+        .open(target)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 32768];
+    loop {
+        let n = src.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(format!("{:x}", hash.finalize()));
+        }
+        hash.update(&buffer[..n]);
+        dst.write_all(&buffer[..n])?;
+    }
+}
+
 pub(super) fn install(
     artifact: &Artifact<'_>,
-    archive: File,
     home: &Path,
     dest: &Path,
     mode: Mode,
+    options: &Options,
+    parallel_files: bool,
 ) -> Result<Value> {
     if mode == Mode::Copy {
-        return extract(archive, dest);
+        return extract(artifact.open(home, options.offline)?, dest);
     }
     let cache = home
         .join("store/expanded")
         .join(artifact.algorithm)
         .join(crate::native::hex(&artifact.digest));
-    let index = unpack(archive, &cache)?;
+    let open = || artifact.open(home, options.offline);
+    let index = if options.reuse {
+        unpack(&cache, open)?
+    } else {
+        let archive = open()?;
+        unpack(&cache, || Ok(archive))?
+    };
     let files = cache.join("files");
     ensure!(files.symlink_metadata()?.is_dir(), "invalid cache root");
     fs::create_dir_all(dest)?;
-    for (key, expected) in index {
-        ensure!(relative(&key), "invalid cache key");
-        let input = files.join(&key);
-        let target = dest.join(&key);
+    let install = |(key, expected): (&PathBuf, &String)| -> Result<()> {
+        ensure!(relative(key), "invalid cache key");
+        let input = files.join(key);
+        let target = dest.join(key);
         let meta = input.symlink_metadata()?;
         if expected.is_empty() {
             ensure!(meta.is_dir(), "changed cache directory");
             fs::create_dir(&target)?;
-            continue;
+            return Ok(());
         }
         ensure!(
-            meta.is_file() && meta.permissions().readonly() && checksum(&input)? == expected,
+            meta.is_file() && meta.permissions().readonly(),
+            "changed cache file"
+        );
+        let permissions = 0o600 | meta.permissions().mode() & 0o155;
+        let actual = match mode {
+            Mode::Private => private_copy(&input, &target, permissions)?,
+            Mode::Hardlink => {
+                fs::hard_link(&input, &target)
+                    .context("hardlinks require the store and checkout on one filesystem")?;
+                checksum(&target)?
+            }
+            Mode::Clone => {
+                let output = File::create_new(&target)?;
+                ioctl_ficlone(&output, File::open(input.as_path())?)?;
+                output.set_permissions(fs::Permissions::from_mode(permissions))?;
+                checksum(&target)?
+            }
+            Mode::Copy => unreachable!(),
+        };
+        ensure!(
+            actual == *expected,
             "expanded cache integrity mismatch for {}",
             input.display()
         );
-        if mode == Mode::Hardlink {
-            fs::hard_link(&input, &target)
-                .context("hardlinks require the store and checkout on one filesystem")?;
-        } else {
-            let output = File::create_new(&target)?;
-            ioctl_ficlone(&output, File::open(input)?)?;
-            output.set_permissions(fs::Permissions::from_mode(
-                0o600 | meta.permissions().mode() & 0o155,
-            ))?;
-        }
+        Ok(())
+    };
+    if parallel_files && index.len() >= 256 {
+        index
+            .iter()
+            .filter(|(_, digest)| digest.is_empty())
+            .try_for_each(install)?;
+        super::parallel(
+            index.iter().filter(|(_, digest)| !digest.is_empty()),
+            install,
+        )?;
+    } else {
+        index.iter().try_for_each(install)?;
     }
     Ok(serde_json::from_slice(&fs::read(
         dest.join("package.json"),
