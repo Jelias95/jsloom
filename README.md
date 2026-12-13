@@ -16,9 +16,11 @@ jsl run dev    # Prepare this checkout if needed, then run its dev script
 
 ## Install
 
-The release binary targets **Linux x86-64 and WSL2** with glibc. It is built on Ubuntu 24.04. Install `curl`, `tar`, gzip and CA certificates. On WSL, keep checkouts and caches on the Linux filesystem.
+Download `jsl` from [GitHub Releases](https://github.com/Jelias95/jsloom/releases/latest), **not** `npm install jsl`. An unrelated linter uses the same command. Check `type -a jsl` or `Get-Command jsl -All` if the wrong program starts.
 
-First check `type -a jsl`: an unrelated linter uses the same command. Download the [release](https://github.com/Jelias95/jsloom/releases/latest) directly, **not** via `npm install jsl`. These commands verify the checksum and install to `~/.local/bin/jsl` without root or a GitHub account.
+### macOS and Linux
+
+Use the same commands on Intel/AMD x86-64 and ARM64. Linux releases are static executables, not tied to a distribution's glibc. Downloads need `curl`, `tar`, gzip and CA certificates. Node and native dependencies still need to match your OS: on musl Linux use a compatible system Node with npm and headers, as in `node:24-alpine`, rather than the official glibc build.
 
 ```sh
 (
@@ -26,19 +28,46 @@ First check `type -a jsl`: an unrelated linter uses the same command. Download t
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   cd "$tmp"
-  release=https://github.com/Jelias95/jsloom/releases/download/v2.2.0
-  curl -fLO "$release/jsl-linux-x86_64"
+  release=https://github.com/Jelias95/jsloom/releases/download/v2.3.0
+  case "$(uname -s)" in Darwin) os=macos ;; Linux) os=linux ;; *) exit 1 ;; esac
+  case "$(uname -m)" in arm64|aarch64) arch=aarch64 ;; x86_64) arch=x86_64 ;; *) exit 1 ;; esac
+  asset=jsl-$os-$arch
+  curl -fLO "$release/$asset"
   curl -fLO "$release/SHA256SUMS"
-  sha256sum -c SHA256SUMS
-  install -Dm755 jsl-linux-x86_64 "$HOME/.local/bin/jsl"
+  awk -v file="$asset" '$2 == file' SHA256SUMS > selected.sha256
+  if [ "$os" = macos ]; then shasum -a 256 -c selected.sha256; else sha256sum -c selected.sha256; fi
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 "$asset" "$HOME/.local/bin/jsl"
 )
 export PATH="$HOME/.local/bin:$PATH"
 jsl --version
 ```
 
-Expect `jsl 2.2.0`.
+### Windows x64 (PowerShell)
 
-**From source:** in this repository, run `cargo install --locked --path .` with Rust 1.89+ and a C compiler for bundled SQLite. Put Cargo's bin directory on `PATH`. Linux arm64 is untested.
+Use a current Windows installation with `curl.exe` and `tar.exe`. This installs for your user and updates the current session's `Path`.
+
+```powershell
+$release = 'https://github.com/Jelias95/jsloom/releases/download/v2.3.0'
+$asset = 'jsl-windows-x86_64.exe'
+$bin = Join-Path $env:LOCALAPPDATA 'Programs\JSLoom'
+$tmp = New-TemporaryFile
+$checksums = New-TemporaryFile
+try {
+  Invoke-WebRequest -UseBasicParsing "$release/$asset" -OutFile $tmp.FullName
+  Invoke-WebRequest -UseBasicParsing "$release/SHA256SUMS" -OutFile $checksums.FullName
+  $sum = (Get-Content $checksums.FullName | Where-Object { $_.EndsWith("  $asset") }) -split '\s+'
+  if ((Get-FileHash $tmp.FullName -Algorithm SHA256).Hash -ne $sum[0]) { throw 'Invalid checksum' }
+  New-Item -ItemType Directory -Force $bin | Out-Null
+  Copy-Item $tmp.FullName (Join-Path $bin 'jsl.exe') -Force
+} finally { Remove-Item $tmp.FullName, $checksums.FullName }
+$env:Path = "$bin;$env:Path"
+jsl --version
+```
+
+Expect `jsl 2.3.0`. Add the install directory to your user `PATH` for future sessions.
+
+**From source:** in this repository, run `cargo install --locked --path .` with Rust 1.89+ and a C compiler for bundled SQLite. Put Cargo's bin directory on `PATH`.
 
 ## First run
 
@@ -111,7 +140,7 @@ jsl -C ../feature doctor --json && jsl -C ../feature run --no-sync test
 
 `jsl worktrees --json` lists projects from the same Git repository, including linked worktrees outside the current directory. It doesn't list empty checkouts. `jsl scan ~/repos --depth 6 --json` discovers projects across repositories. Both return arrays. `jsl list --cached --json` is inventory only, not proof of readiness. Use `jsl doctor --all --json` for recorded installations.
 
-Concurrent launches serialize preparation, then run together. Dependency edits, installs and sleep need exclusive access. Use separate worktrees for agents writing to the same build outputs. Programs started outside JSLoom or closing inherited lock descriptors aren't protected.
+Concurrent launches serialize preparation, then run together. Dependency edits, installs and sleep need exclusive access. Use separate worktrees for agents writing to the same build outputs. Programs started outside JSLoom or closing inherited lock descriptors aren't protected. On Windows `jsl` holds the lease until the child exits; detached descendants can outlive it.
 
 ### Prepare a worktree without migrating
 
@@ -143,7 +172,7 @@ jsl isolate --ref HEAD~1 test -- --watch
 
 **Node**, in priority order: `devEngines.runtime` or `engines.runtime` for Node, `.node-version`, `.nvmrc`, `volta.node`, ancestor version files up to the Git boundary, `engines.node`, then `lts/*`. An exact pin is the reproducible choice.
 
-JSLoom prefers a matching managed Node, then a compatible official distribution under fnm, nvm, `/usr/local` or `/usr`. It checks release headers and bundled npm rather than executing `PATH` shims. Borrowed installs aren't copied or collected. Set `JSLOOM_MANAGED_ONLY=1` to opt out. Missing Node distributions are downloaded and verified against the official SHA-256 manifest over HTTPS.
+JSLoom prefers a matching managed Node, then checks fnm, nvm and system installations. It never searches `PATH` for a Node shim. On Unix it reads release headers and bundled npm metadata. On Windows it probes complete installations under fnm, nvm-windows and `Program Files` by running their `node.exe` directly and caches the version. Set `JSLOOM_MANAGED_ONLY=1` to disable borrowing. Borrowed installs aren't copied or collected. Downloads are checked against the official SHA-256 manifest over HTTPS.
 
 **Manager:** `jsloom.lock` selects native mode. Otherwise JSLoom reads `packageManager` and the manager lockfile. Conflicting signals stop the command. `--manager` is for unpinned projects. Without a signal, existing projects use bundled npm. Unpinned pnpm uses 10, Bun uses 1, and Yarn uses 1 or 4 based on configuration. Manager pins must be numeric, not URLs. Deno is install-only.
 
@@ -158,6 +187,8 @@ eval "$(jsl env)"        # Enable for this Bash or Zsh session
 node -v                  # Follows project selection at invocation time
 eval "$(jsl env --off)"  # Remove JSLoom's shims from PATH
 ```
+
+On Windows use `jsl env | Invoke-Expression` in PowerShell and `jsl env --off | Invoke-Expression` to deactivate.
 
 Activation adds shims for `node`, `npm`, `npx`, `pnpm`, `yarn` and `bun`. Changing directories doesn't execute code. Invoking a shim can install a tool but doesn't automatically sync dependencies. Keep one `PATH` manager in charge: avoid competing fnm/nvm auto-switch hooks. JSLoom never edits your shell profile.
 
@@ -175,7 +206,7 @@ jsl sync --offline
 
 Commit `package.json` and `jsloom.lock`. A bare add saves a caret range. Resolution prefers compatible locked versions and otherwise chooses stable public npm releases. Required peers can be installed without making them direct dependencies. Optional peers constrain an existing host but don't create one. Conflicts or unsupported nested contexts stop installation rather than silently ignoring peer requirements.
 
-`jsl run` uses `/bin/sh`, exposes local binaries and runs the corresponding `pre` and `post` scripts. `jsl x` and `jsl tool` still use npm.
+`jsl run` uses `/bin/sh` on Unix and bundled `npm run` on Windows. It exposes local binaries and runs the corresponding `pre` and `post` scripts. `jsl x` and `jsl tool` still use npm.
 
 ### Migrate an existing project
 
@@ -236,7 +267,7 @@ Export writes a lockfile, not the manifest or dependencies. It never overwrites 
 
 ## Storage
 
-By default, data lives in `$XDG_DATA_HOME/jsloom` or `~/.local/share/jsloom`. Override it with an absolute `JSLOOM_HOME`. Runtimes, managers, caches, registry and leases are shared by commands using that home. Each checkout has its own installed tree.
+By default, data lives in `$XDG_DATA_HOME/jsloom` or `~/.local/share/jsloom` on Unix and `%LOCALAPPDATA%\jsloom` on Windows. Override it with an absolute `JSLOOM_HOME`. Runtimes, managers, caches, registry and leases are shared by commands using that home. Each checkout has its own installed tree.
 
 Native installs verify SHA-512 or SHA-256 content from the native store or JSLoom's npm cache. Larger graphs use up to eight staging workers. Files are cloned copy-on-write where supported, otherwise extracted as isolated writable copies.
 
@@ -249,7 +280,7 @@ Some npm tarballs contain both `package/./dist/index.js` and `package/dist/index
 | `jsl sync --locked` | Refuse native dependency drift instead of updating the lock |
 | `jsl sync --offline` | Also require installed Node and cached packages |
 | `jsl sync --hardlink` | Explicitly share read-only files across trusted native checkouts on one filesystem |
-| `jsl storage` | Count allocated blocks, counting hardlinks once; reflink sharing isn't measurable here |
+| `jsl storage` | Count allocated blocks (logical file sizes on Windows), counting hardlinks once; reflink sharing isn't measurable here |
 | `jsl sleep ./old-app` | Preview removal of a managed root `node_modules` |
 | `jsl clean --inactive 90d` | Preview sleeping installs inactive through JSLoom |
 | `jsl clean --unused` | Preview forgetting missing projects |
@@ -280,7 +311,7 @@ GC gives runtimes and caches a 30-day grace period. It protects selected and exp
 
 ## Development
 
-Submit changes by pull request. The **JSLoom checks** gate requires formatting, lint, unit, model, integration, solver and real-manager jobs to pass on an up-to-date branch. Resolve review conversations before merging.
+Submit changes by pull request. The **JSLoom checks** gate requires formatting, lint, unit, model, integration, solver, mutation, real-manager and desktop release jobs to pass on an up-to-date branch. Resolve review conversations before merging.
 
 ```sh
 cargo fmt --check
@@ -299,6 +330,10 @@ python3 bench/launch.py --binary "$JSLOOM_BIN" --projects 100 --runs 21
 ```
 
 Integration tests need Git, Python 3 and a real Node distribution with npm. The [migration matrix](tests/managers.py) additionally needs network access and the selected tools on `PATH`; see the [CI workflow](.github/workflows/ci.yml) for versions.
+
+`python tests/desktop.py /path/to/jsl` exercises managed Node, shims, npm, migration, offline installs, hardlink cleanup, script arguments, package executables, sleep and rollback in a temporary project. It also launches provisioned Bun, pnpm and Deno. The Alpine job passes `--system-node` to borrow Node and skip glibc-only Deno.
+
+For the same targeted mutation check as CI, install [cargo-mutants](https://github.com/sourcefrog/cargo-mutants) 27.1.0 and run `bash tests/mutations.sh` on Linux. It changes one decision at a time in dependency lookup, platform selection, name validation and Bun lock import, then runs the Rust tests. Inspect surviving changes in `mutants.out/` and add a behavioral assertion or simplify redundant code. The gate covers these decisions, not every branch in the CLI.
 
 `bench/launch.py` reports warm launch median and p95. For installation comparisons, run `python3 -B bench/prepare.py /path/to/bun-project --binary "$JSLOOM_BIN" --runs 11` with Bun and GNU time installed. It copies only `package.json` and `bun.lock` into temporary directories, warms isolated caches, then reports median fresh and already-prepared times and peak RSS from separate fresh runs. Use a standalone supported graph. Both benchmarks accept `--baseline /path/to/older/jsl` for interleaved comparisons.
 
