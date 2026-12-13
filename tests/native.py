@@ -71,6 +71,30 @@ class NativeTests(ProjectCase):
         self.manifest.write_text(json.dumps({**root, "scripts": {"test": "hello"}}))
         return cached
 
+    def test_cold_checkouts_share_only_trusted_inodes_across_lock_formats(self):
+        self.fixture(extra={f"lib/{i}": str(i) for i in range(150)})
+        self.jsl("migrate")
+        roots = [self.base / f"agent-{i}" for i in range(8)]
+        for i, root in enumerate(roots):
+            shutil.copytree(self.app, root)
+            if i % 2:
+                (root / "jsloom.lock").unlink()
+
+        def prepare(i):
+            flags = ["--hardlink"] if i < 4 else []
+            self.jsl("prepare", "--offline", *flags, cwd=roots[i])
+            package = roots[i] / "node_modules/@sample/tool"
+            self.assertEqual((package / "lib/149").read_text(), "149")
+            self.assertTrue(
+                (roots[i] / "node_modules/.bin/hello").samefile(package / "cli.cjs")
+            )
+            return (package / "cli.cjs").stat().st_ino
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(roots)) as pool:
+            inodes = list(pool.map(prepare, range(len(roots))))
+        self.assertEqual(len(set(inodes[:4])), 1)
+        self.assertEqual(len(set(inodes[3:])), 5)
+
     def test_parallel_prepare_reuses_verified_files_not_checkout_mutations(self):
         archive = self.fixture()
         other = self.base / "second"
