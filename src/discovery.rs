@@ -33,7 +33,7 @@ pub struct Checkout {
 }
 
 pub fn checkout(path: &Path) -> Option<Checkout> {
-    let path = fs::canonicalize(path).ok()?;
+    let path = crate::platform::canonicalize(path).ok()?;
     path.ancestors()
         .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())
         .and_then(exact)
@@ -64,18 +64,22 @@ fn exact(root: &Path) -> Option<Checkout> {
     if target.is_empty() {
         return None;
     }
-    let gitdir = fs::canonicalize(resolve(&dotgit, target)).ok()?;
+    let gitdir = crate::platform::canonicalize(resolve(&dotgit, target)).ok()?;
     let worktrees = gitdir.parent()?;
     if worktrees.file_name()? != OsStr::new("worktrees") {
         return None;
     }
     let common = worktrees.parent()?;
     let back = small_file(&gitdir.join("gitdir"))?;
-    if fs::canonicalize(resolve(&gitdir.join("gitdir"), back.trim_end())).ok()? != dotgit {
+    if crate::platform::canonicalize(resolve(&gitdir.join("gitdir"), back.trim_end())).ok()?
+        != dotgit
+    {
         return None;
     }
     if let Some(text) = small_file(&gitdir.join("commondir"))
-        && fs::canonicalize(resolve(&gitdir.join("commondir"), text.trim_end())).ok()? != common
+        && crate::platform::canonicalize(resolve(&gitdir.join("commondir"), text.trim_end()))
+            .ok()?
+            != common
     {
         return None;
     }
@@ -89,8 +93,7 @@ fn exact(root: &Path) -> Option<Checkout> {
 }
 
 pub fn scan(base: &Path, home: &Path, depth: usize) -> Result<BTreeSet<PathBuf>> {
-    let base = base
-        .canonicalize()
+    let base = crate::platform::canonicalize(base)
         .with_context(|| format!("opening {}", base.display()))?;
     ensure!(base.is_dir(), "not a directory: {}", base.display());
     let mut roots = BTreeSet::new();
@@ -165,8 +168,25 @@ fn keep(entry: &walkdir::DirEntry, home: &Path) -> bool {
     if entry.path() == home || !entry.file_type().is_dir() {
         return false;
     }
+    // walkdir does not follow links, but Windows reports a junction as a
+    // directory; a reparse point is an escape hatch, not a subtree.
+    #[cfg(windows)]
+    if entry.depth() > 0
+        && !fs::symlink_metadata(entry.path()).is_ok_and(|m| crate::platform::directory(&m))
+    {
+        return false;
+    }
     if entry.depth() == 0 {
         return true;
+    }
+    // Case-insensitive filesystems may report the home directory itself.
+    if cfg!(windows)
+        && entry
+            .path()
+            .as_os_str()
+            .eq_ignore_ascii_case(home.as_os_str())
+    {
+        return false;
     }
     let name = entry.file_name().to_string_lossy();
     (!name.starts_with('.') || name == ".worktrees") && !GENERATED.contains(&name.as_ref())
@@ -226,7 +246,7 @@ fn worktrees(common: &Path) -> Vec<PathBuf> {
     records(common)
         .into_iter()
         .filter_map(|(_, dotgit)| {
-            let root = fs::canonicalize(dotgit.parent()?).ok()?;
+            let root = crate::platform::canonicalize(dotgit.parent()?).ok()?;
             exact(&root)
                 .filter(|c| c.linked && c.common == common)
                 .map(|c| c.root)
@@ -285,7 +305,7 @@ mod tests {
     #[test]
     fn discovers_valid_external_worktree_from_either_checkout() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let root = tmp.path().canonicalize()?;
+        let root = crate::platform::canonicalize(tmp.path())?;
         let main = root.join("scan/repo");
         let linked = root.join("elsewhere/feature");
         manifest(&main.join("ui"), "{}")?;
@@ -322,7 +342,7 @@ mod tests {
     #[test]
     fn keeps_nested_package_roots_and_prunes_generated_trees() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let root = tmp.path().canonicalize()?;
+        let root = crate::platform::canonicalize(tmp.path())?;
         manifest(&root.join("solo"), "{}")?;
         manifest(&root.join("solo/inner"), "{}")?;
         manifest(&root.join("solo/node_modules/dep"), "{}")?;
@@ -338,7 +358,7 @@ mod tests {
     #[test]
     fn rejects_untrusted_and_broken_worktree_pointers() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let root = tmp.path().canonicalize()?;
+        let root = crate::platform::canonicalize(tmp.path())?;
         let main = root.join("repo");
         let other = root.join("other");
         manifest(&main, "{}")?;
@@ -358,17 +378,23 @@ mod tests {
             ),
         )?;
 
-        let sneaky = root.join("outside/sneaky");
-        manifest(&sneaky, "{}")?;
-        std::os::unix::fs::symlink(main.join(".git/worktrees/liar"), sneaky.join(".git"))?;
+        #[cfg(unix)]
+        let sneaky = {
+            let sneaky = root.join("outside/sneaky");
+            manifest(&sneaky, "{}")?;
+            std::os::unix::fs::symlink(main.join(".git/worktrees/liar"), sneaky.join(".git"))?;
+            sneaky
+        };
 
         let meta = main.join(".git/worktrees/escape");
         fs::create_dir_all(&meta)?;
         fs::write(meta.join("gitdir"), "../../../../outside/../other/.git\n")?;
 
-        for dir in [&liar, &broken, &sneaky] {
+        for dir in [&liar, &broken] {
             assert!(exact(dir).is_none(), "{} must be rejected", dir.display());
         }
+        #[cfg(unix)]
+        assert!(exact(&sneaky).is_none(), "symlinked .git must be rejected");
         assert_eq!(worktrees(&main.join(".git")), Vec::<PathBuf>::new());
         assert_eq!(
             scan(&main, &root.join("home"), 4)?,

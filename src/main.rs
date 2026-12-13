@@ -7,6 +7,7 @@ mod isolate;
 mod manager;
 mod native;
 mod node;
+mod platform;
 mod project;
 mod registry;
 mod session;
@@ -25,7 +26,6 @@ use std::{
     env,
     fs::{self, File},
     io::{IsTerminal, Write},
-    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{ExitCode, ExitStatus},
 };
@@ -89,11 +89,16 @@ fn inspect(db: &Registry, project: &Project, doctor: bool, machine: bool) -> Res
 }
 
 fn exit(status: ExitStatus) -> ExitCode {
-    ExitCode::from(
+    #[cfg(unix)]
+    let code = {
+        use std::os::unix::process::ExitStatusExt;
         status
             .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)) as u8,
-    )
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
+    };
+    #[cfg(windows)]
+    let code = status.code().unwrap_or(1);
+    ExitCode::from(code as u8)
 }
 
 fn outdated(home: &Path, project: &Project) -> Result<ExitCode> {
@@ -149,28 +154,36 @@ fn home() -> Result<PathBuf> {
     let home = if let Some(path) = env::var_os("JSLOOM_HOME") {
         PathBuf::from(path)
     } else {
-        let user = PathBuf::from(env::var_os("HOME").context("set HOME or JSLOOM_HOME")?);
-        env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| user.join(".local/share"))
-            .join("jsloom")
+        platform::data_dir()?.join("jsloom")
     };
     ensure!(home.is_absolute(), "JSLOOM_HOME must be absolute");
     fs::create_dir_all(&home)?;
-    Ok(fs::canonicalize(home)?)
+    Ok(platform::canonicalize(home)?)
 }
 
 // GC uses directory mtime for the grace period. Refresh it at most daily,
 // including for shell-only projects that have never run `jsl sync`.
 fn used_runtime(dir: &Path) {
     if let Ok(meta) = dir.symlink_metadata()
-        && meta.is_dir()
+        && platform::directory(&meta)
         && let Ok(modified) = meta.modified()
         && modified.elapsed().is_ok_and(|age| age.as_secs() >= 86_400)
-        && let Ok(file) = File::open(dir)
     {
-        let _ = file.set_modified(std::time::SystemTime::now());
+        #[cfg(windows)]
+        let handle = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+            File::options()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(dir)
+        };
+        #[cfg(unix)]
+        let handle = File::open(dir);
+        if let Ok(file) = handle {
+            let _ = file.set_modified(std::time::SystemTime::now());
+        }
     }
 }
 
@@ -297,7 +310,7 @@ fn run() -> Result<ExitCode> {
         Action::Install { spec } => {
             if let Some(version) = spec.strip_prefix("node@") {
                 let node = node::ensure_managed(&home, version)?;
-                db.keep_runtime(node.bin.parent().context("missing runtime root")?)?;
+                db.keep_runtime(platform::node_root(&node.bin)?)?;
                 println!("node@{} {}", node.version, node.bin.display());
             } else {
                 let node = node::ensure(&home, "lts/*")?;
@@ -319,7 +332,7 @@ fn run() -> Result<ExitCode> {
             temp.persist(root.join(".node-version"))?;
             println!("Pinned node@{} in {}", node.version, root.display());
             if node.bin.starts_with(home.join("runtimes/node")) {
-                db.keep_runtime(node.bin.parent().context("missing runtime root")?)?;
+                db.keep_runtime(platform::node_root(&node.bin)?)?;
             }
         }
         Action::Tool {

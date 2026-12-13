@@ -18,9 +18,11 @@ pub fn target(root: &Path, spec: &str) -> Result<PathBuf> {
                 entered = true;
                 path.push(name);
                 ensure!(
-                    path.symlink_metadata()
-                        .with_context(|| format!("opening {spec}"))?
-                        .is_dir(),
+                    crate::platform::directory(
+                        &path
+                            .symlink_metadata()
+                            .with_context(|| format!("opening {spec}"))?
+                    ),
                     "{spec} must be a directory without symlink redirects"
                 );
             }
@@ -144,7 +146,12 @@ pub fn stamp(hash: &mut Sha256, root: &Path, name: &str, spec: &str) {
     hash.update([0]);
     match target(root, spec).and_then(|path| {
         let link = root.join("node_modules").join(name);
-        hash.update([u8::from(link.read_link().is_ok_and(|p| p == path))]);
+        #[cfg(unix)]
+        let matches = link.read_link().is_ok_and(|p| p == path);
+        #[cfg(windows)]
+        let matches = junction::exists(&link).unwrap_or(false)
+            && crate::platform::canonicalize(&link).is_ok_and(|p| p == path);
+        hash.update([u8::from(matches)]);
         read(&path, MANIFEST)
     }) {
         Ok(data) => hash.update(Sha256::digest(data)),

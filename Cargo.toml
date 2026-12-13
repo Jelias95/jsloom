@@ -1,6 +1,6 @@
 [package]
 name = "jsloom"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -16,11 +16,10 @@ path = "src/main.rs"
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
-crossterm = { version = "0.29", default-features = false, features = ["events"] }
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
 flate2 = "1"
 node-semver = "2"
 rusqlite = { version = "0.37", features = ["bundled"] }
-rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
@@ -29,6 +28,14 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 unicode-width = "0.2"
 walkdir = "2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+dunce = "1"
+file-id = "0.2.3"
+junction = "2.1"
 
 [lints.rust]
 unsafe_code = "forbid"

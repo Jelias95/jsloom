@@ -74,7 +74,7 @@ fn scoped_nested_versions_follow_the_nearest_ancestor() -> Result<()> {
 fn optional_platform_subtrees_stay_locked_but_are_not_installed() -> Result<()> {
     let manifest = json!({"dependencies":{"shared":"*"},"optionalDependencies":{"mac":"*"}});
     let mut mac = package("mac", "1.0.0");
-    mac["os"] = json!(["darwin"]);
+    mac["os"] = json!([format!("!{}", crate::platform::NPM_OS)]);
     mac["dependencies"] = json!({"shared":"*","helper":"*"});
     let packages = Packages::from([
         (String::new(), manifest.clone()),
@@ -89,6 +89,83 @@ fn optional_platform_subtrees_stay_locked_but_are_not_installed() -> Result<()> 
         ["node_modules/shared"]
     );
     assert!(graph::validate(&json!({"dependencies":{"shared":"*"}}), &packages).is_err());
+    Ok(())
+}
+
+#[test]
+fn host_constraints_handle_exclusions_wildcards_and_optional_packages() -> Result<()> {
+    let host = crate::platform::NPM_OS;
+    let root = json!({"optionalDependencies":{"addon":"1"}});
+    let mut addon = package("addon", "1.0.0");
+    for (os, enabled) in [
+        (json!(["any"]), true),
+        (json!([host]), true),
+        (json!(["!other"]), true),
+        (json!(["other"]), false),
+        (json!([host, format!("!{host}")]), false),
+    ] {
+        addon["os"] = os;
+        let packages = Packages::from([
+            (String::new(), root.clone()),
+            ("node_modules/addon".into(), addon.clone()),
+        ]);
+        assert_eq!(
+            graph::validate(&root, &packages)?.contains("node_modules/addon"),
+            enabled,
+            "{addon}"
+        );
+    }
+    addon["os"] = json!([host]);
+    addon["libc"] = json!([format!("!{}", crate::platform::libc())]);
+    let packages = Packages::from([
+        (String::new(), root.clone()),
+        ("node_modules/addon".into(), addon),
+    ]);
+    assert_eq!(
+        graph::validate(&root, &packages)?.contains("node_modules/addon"),
+        !cfg!(target_os = "linux")
+    );
+    Ok(())
+}
+
+#[test]
+fn only_root_dev_tools_are_installed_and_empty_groups_are_optional() -> Result<()> {
+    let root = json!({"devDependencies":{"tool":"1"}});
+    let mut tool = package("tool", "1.0.0");
+    tool["devDependencies"] = json!({"private-build-tool":"1"});
+    let packages = Packages::from([(String::new(), root), ("node_modules/tool".into(), tool)]);
+    let manifest = json!({"dependencies":{}, "devDependencies":{"tool":"1"}});
+    assert!(graph::validate(&manifest, &packages)?.contains("node_modules/tool"));
+    assert!(graph::validate(&json!({}), &packages).is_err());
+    Ok(())
+}
+
+#[test]
+fn link_requests_require_both_link_identity_and_exact_destination() -> Result<()> {
+    let link = json!({"link": true, "resolved":"../library"});
+    assert!(graph::matches("library", "file:../library", &link)?);
+    assert!(!graph::matches("library", "file:../other", &link)?);
+    assert!(!graph::matches(
+        "library",
+        "file:../library",
+        &json!({"resolved":"../library"})
+    )?);
+    Ok(())
+}
+
+#[test]
+fn bun_optional_peer_may_be_missing_but_not_declared_required() -> Result<()> {
+    let root = json!({"dependencies":{"plugin":"1"}});
+    let mut raw = json!({
+        "lockfileVersion":2,"workspaces":{"":root},
+        "packages":{"plugin":["plugin@1.0.0","",{
+            "peerDependencies":{"host":"1"},"optionalPeers":["host"]
+        },package("plugin","1.0.0")["integrity"]]}
+    });
+    let packages = bun::import(&encode(&raw)?)?;
+    assert!(graph::validate(&root, &packages)?.contains("node_modules/plugin"));
+    raw["packages"]["plugin"][2]["peerDependenciesMeta"]["host"]["optional"] = false.into();
+    assert!(bun::import(&encode(&raw)?).is_err());
     Ok(())
 }
 

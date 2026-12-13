@@ -170,6 +170,23 @@ pub fn init(root: &Path, data: &Value) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn run(
+    home: &Path,
+    node: &Node,
+    project: &Project,
+    script: &str,
+    args: &[OsString],
+) -> Result<Command> {
+    let mut cmd = manager::command(home, node, &node.bin, "npm")?;
+    cmd.current_dir(&project.package)
+        .env("INIT_CWD", env::current_dir()?)
+        .args(["run", script, "--"])
+        .args(args);
+    Ok(cmd)
+}
+
+#[cfg(unix)]
 pub fn run(
     home: &Path,
     node: &Node,

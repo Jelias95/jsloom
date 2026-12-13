@@ -79,10 +79,13 @@ fn name_prefix(path: &Path, name: &str) -> bool {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    if a == b {
+    if a == b || (cfg!(windows) && a.as_os_str().eq_ignore_ascii_case(b.as_os_str())) {
         return true;
     }
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
+    match (
+        crate::platform::canonicalize(a),
+        crate::platform::canonicalize(b),
+    ) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
@@ -125,15 +128,60 @@ fn launcher_text(home: &Path) -> Result<Vec<String>> {
 }
 
 fn referenced_by_launcher(path: &Path, launchers: &[String]) -> bool {
-    path.to_str().is_none_or(|path| {
-        let quoted = path.replace('\'', "'\\''");
-        launchers.iter().any(|text| text.contains(&quoted))
+    let Some(path) = path.to_str() else {
+        return true;
+    };
+    // Unix launchers quote with single quotes; Windows `.cmd` shims often use
+    // double quotes or escaped separators. Compare canonical separators and
+    // ignore case, which is how Windows paths resolve.
+    let plain = strip_case(path.replace('\\', "/"));
+    let quoted = plain.replace('\'', "'\\''");
+    launchers.iter().any(|text| {
+        let text = strip_case(text.replace('\\', "/"));
+        text.contains(&plain) || text.contains(&quoted)
     })
+}
+
+fn strip_case(text: String) -> String {
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
 }
 
 fn real_dir(path: &Path) -> Option<fs::Metadata> {
     let meta = fs::symlink_metadata(path).ok()?;
-    (meta.file_type().is_dir() && !meta.file_type().is_symlink()).then_some(meta)
+    crate::platform::directory(&meta).then_some(meta)
+}
+
+/// Links and Windows reparse points are neither followed nor deleted.
+fn link(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || (meta.is_dir() && !crate::platform::directory(meta))
+}
+
+/// Never descend through a link, which would count or delete foreign trees.
+/// Unreadable entries stay in the walk so the caller fails closed.
+fn descendable(entry: &walkdir::DirEntry) -> bool {
+    !entry
+        .path()
+        .symlink_metadata()
+        .is_ok_and(|meta| link(&meta))
+}
+
+/// The Node install layout differs: Unix keeps `bin/node` and `bin/npm`,
+/// Windows ships a prefix directory with `node.exe` and `npm.cmd`.
+fn node_binaries(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        dir.join("bin/node").is_file() && dir.join("bin/npm").is_file()
+    }
+    #[cfg(windows)]
+    {
+        dir.join("node.exe").is_file()
+            && dir.join("npm.cmd").is_file()
+            && dir.join("node_modules/npm/bin/npm-cli.js").is_file()
+    }
 }
 
 fn idle_time(time: SystemTime, now: SystemTime) -> bool {
@@ -160,10 +208,7 @@ fn node_version(dir: &Path) -> Option<(String, Option<String>)> {
     }
     let value: serde_json::Value = serde_json::from_slice(&fs::read(marker).ok()?).ok()?;
     let version = value.get("version")?.as_str()?.to_owned();
-    if node_semver::Version::parse(&version).is_err()
-        || !dir.join("bin/node").is_file()
-        || !dir.join("bin/npm").is_file()
-    {
+    if node_semver::Version::parse(&version).is_err() || !node_binaries(dir) {
         return None;
     }
     let lts = value.get("lts").and_then(|v| v.as_str()).map(str::to_owned);
@@ -274,7 +319,13 @@ fn remove_node(path: &Path, version: &str, apply: bool) -> Result<bool> {
 
 fn provisioned_version(dir: &Path, name: &str) -> Option<String> {
     let bin = dir.join("node_modules/.bin");
-    if fs::symlink_metadata(bin.join(name)).is_err() {
+    // Windows package bins are `.cmd` shims; Unix installs real files.
+    let bin_name = if cfg!(windows) {
+        format!("{name}.cmd")
+    } else {
+        name.to_owned()
+    };
+    if fs::symlink_metadata(bin.join(&bin_name)).is_err() {
         return None;
     }
     let marker = bin.join(".jsloom-version");
@@ -390,14 +441,18 @@ fn tree_idle(root: &Path, now: SystemTime) -> bool {
     if real_dir(root).is_none() {
         return false;
     }
-    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(descendable)
+    {
         let Ok(entry) = entry else { return false };
         let Ok(meta) = entry.path().symlink_metadata() else {
             return false;
         };
         // Reading the directory or our own metadata during a preview can
         // update its atime. Don't let that make preview and apply disagree.
-        if meta.is_symlink() {
+        if link(&meta) {
             continue;
         }
         // Our own markers are read during classification, so only their
@@ -432,7 +487,11 @@ fn prune_npm(home: &Path, now: SystemTime, apply: bool) -> Result<usize> {
         if real_dir(&dir).is_none() {
             continue;
         }
-        for entry in walkdir::WalkDir::new(&dir).follow_links(false) {
+        for entry in walkdir::WalkDir::new(&dir)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(descendable)
+        {
             let Ok(entry) = entry else { continue };
             let Ok(meta) = entry.path().symlink_metadata() else {
                 continue;
@@ -524,9 +583,19 @@ mod tests {
 
     fn node_runtime(home: &Path, version: &str, lts: Option<&str>) {
         let dir = home.join("runtimes/node").join(version);
-        fs::create_dir_all(dir.join("bin")).unwrap();
-        fs::write(dir.join("bin/node"), b"#!/bin/sh\n").unwrap();
-        fs::write(dir.join("bin/npm"), b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(dir.join("bin")).unwrap();
+            fs::write(dir.join("bin/node"), b"#!/bin/sh\n").unwrap();
+            fs::write(dir.join("bin/npm"), b"#!/bin/sh\n").unwrap();
+        }
+        #[cfg(windows)]
+        {
+            fs::create_dir_all(dir.join("node_modules/npm/bin")).unwrap();
+            fs::write(dir.join("node.exe"), b"MZ").unwrap();
+            fs::write(dir.join("npm.cmd"), b"@echo off\r\n").unwrap();
+            fs::write(dir.join("node_modules/npm/bin/npm-cli.js"), b"").unwrap();
+        }
         fs::write(
             dir.join(".jsloom.json"),
             serde_json::json!({ "version": version, "lts": lts }).to_string(),
@@ -568,6 +637,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn preview_deletes_nothing_and_hazards_are_ignored() -> Result<()> {
         let home = tempfile::tempdir()?;
@@ -592,6 +662,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinked_runtimes_root_is_not_followed() -> Result<()> {
         let home = tempfile::tempdir()?;
@@ -629,6 +700,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn launchers_and_kept_runtimes_are_protected() -> Result<()> {
         let home = tempfile::tempdir()?;
@@ -646,7 +718,7 @@ mod tests {
             ),
         )?;
         let db = Registry::open(home.path())?;
-        db.keep_runtime(&fs::canonicalize(&pinned)?)?;
+        db.keep_runtime(&crate::platform::canonicalize(&pinned)?)?;
         collect_at(home.path(), &db, true, future())?;
         assert!(tooled.is_dir());
         assert!(pinned.is_dir());
@@ -663,7 +735,8 @@ mod tests {
                 .join(format!("bun-{label}-{}", hash.to_string().repeat(64)));
             let bin = dir.join("node_modules/.bin");
             fs::create_dir_all(&bin).unwrap();
-            fs::write(bin.join("bun"), b"x").unwrap();
+            let shim = if cfg!(windows) { "bun.cmd" } else { "bun" };
+            fs::write(bin.join(shim), b"x").unwrap();
             fs::write(bin.join(".jsloom-version"), version).unwrap();
             dir
         };
@@ -677,7 +750,7 @@ mod tests {
         )?;
 
         let db = Registry::open(home.path())?;
-        db.keep_runtime(&fs::canonicalize(&used)?)?;
+        db.keep_runtime(&crate::platform::canonicalize(&used)?)?;
         collect_at(home.path(), &db, true, future())?;
         assert!(used.is_dir());
         assert!(!unused.exists());
@@ -687,6 +760,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn prunes_idle_npm_cache_but_keeps_recent_and_symlinks() -> Result<()> {
         let home = tempfile::tempdir()?;

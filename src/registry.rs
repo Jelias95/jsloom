@@ -1,7 +1,6 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, Metadata};
-use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -47,7 +46,7 @@ impl Registry {
     pub fn open(home: &Path) -> Result<Self> {
         fs::create_dir_all(home)
             .with_context(|| format!("creating JSLoom home {}", home.display()))?;
-        let home = fs::canonicalize(home)
+        let home = crate::platform::canonicalize(home)
             .with_context(|| format!("resolving JSLoom home {}", home.display()))?;
         let conn = Connection::open(home.join(DB_NAME))
             .with_context(|| format!("opening registry in {}", home.display()))?;
@@ -64,7 +63,7 @@ impl Registry {
         }
         // Serialise first use across multiple agents. SQLite's initial WAL
         // transition can otherwise fail with BUSY before the schema exists.
-        let init = fs::File::open(&home)?;
+        let init = init_lock(&home)?;
         init.lock()?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         if schema()? >= 3 {
@@ -168,7 +167,7 @@ impl Registry {
         stamp: &str,
         key: Option<&str>,
     ) -> Result<()> {
-        let root = fs::canonicalize(root)
+        let root = crate::platform::canonicalize(root)
             .with_context(|| format!("resolving project root {}", root.display()))?;
         let meta = real_dir_metadata(&root)
             .with_context(|| format!("project root is not a directory: {}", root.display()))?;
@@ -179,8 +178,13 @@ impl Registry {
             fs::File::create_new(root.join("node_modules/.jsloom-installed"))
                 .context("marking managed node_modules")?;
         }
+        let root_identity = identity(&root, &meta).context("identifying the project root")?;
         let (nm_dev, nm_ino) = match &nm_meta {
-            Some(m) => (Some(m.dev() as i64), Some(m.ino() as i64)),
+            Some(m) => {
+                let (dev, ino) =
+                    identity(&root.join("node_modules"), m).context("identifying node_modules")?;
+                (Some(dev as i64), Some(ino as i64))
+            }
             None => (None, None),
         };
         let synced = nm_meta.is_some() || pnp_marker(&root);
@@ -209,8 +213,8 @@ impl Registry {
                     stamp,
                     now_unix(),
                     synced,
-                    meta.dev() as i64,
-                    meta.ino() as i64,
+                    root_identity.0 as i64,
+                    root_identity.1 as i64,
                     nm_dev,
                     nm_ino,
                     key,
@@ -221,7 +225,7 @@ impl Registry {
     }
 
     pub fn stamp(&self, root: &Path) -> Result<Option<String>> {
-        let Ok(canonical) = fs::canonicalize(root) else {
+        let Ok(canonical) = crate::platform::canonicalize(root) else {
             return Ok(None);
         };
         let Some(entry) = self.load_entry(utf8_path(&canonical)?)? else {
@@ -262,7 +266,7 @@ impl Registry {
     }
 
     pub fn invalidate(&self, root: &Path) -> Result<()> {
-        let Ok(canonical) = fs::canonicalize(root) else {
+        let Ok(canonical) = crate::platform::canonicalize(root) else {
             return Ok(());
         };
         let key = utf8_path(&canonical)?;
@@ -387,7 +391,7 @@ impl Registry {
             if missing(path) {
                 item.status = "missing".into();
                 item.detail = "Checkout absent; jsl gc can forget this entry".into();
-            } else if fs::canonicalize(path).as_ref().ok() != Some(path)
+            } else if crate::platform::canonicalize(path).as_ref().ok() != Some(path)
                 || !path.join("package.json").is_file()
             {
                 item.status = "changed".into();
@@ -520,7 +524,7 @@ impl Registry {
     }
 
     pub fn sleep(&self, root: &Path, apply: bool) -> Result<()> {
-        let root = fs::canonicalize(root)
+        let root = crate::platform::canonicalize(root)
             .with_context(|| format!("resolving project root {}", root.display()))?;
         let key = utf8_path(&root)?;
         let _lock = crate::project_lock(&self.home, &root)?;
@@ -606,7 +610,7 @@ impl Registry {
         }
         let root_meta = real_dir_metadata(path)
             .with_context(|| format!("{} is not a real directory", path.display()))?;
-        if identity(&root_meta) != entry.root_identity {
+        if identity(path, &root_meta) != Some(entry.root_identity) {
             bail!("{} changed since it was recorded", path.display());
         }
         if pnp_marker(path) {
@@ -618,7 +622,7 @@ impl Registry {
         let nm = path.join("node_modules");
         let nm_meta = real_dir_metadata(&nm)
             .with_context(|| format!("{} is not a real directory", nm.display()))?;
-        if entry.nm_identity != Some(identity(&nm_meta)) || !marked(path) {
+        if entry.nm_identity != identity(&nm, &nm_meta) || !marked(path) {
             bail!("{} changed since it was recorded", nm.display());
         }
         if !has_lockfile(path) {
@@ -691,14 +695,92 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     })
 }
 
-fn identity(meta: &Metadata) -> (u64, u64) {
-    (meta.dev(), meta.ino())
+/// A stable `(volume, file)` pair. Unix uses `(st_dev, st_ino)`; Windows
+/// uses the volume serial number and file index reported by `file-id`.
+pub(crate) fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path)?;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use file_id::FileId;
+        Ok(match file_id::get_file_id(path)? {
+            FileId::LowRes {
+                volume_serial_number,
+                file_index,
+            } => (u64::from(volume_serial_number), file_index),
+            FileId::HighRes {
+                volume_serial_number,
+                file_id,
+            } => (volume_serial_number, fold_u128(file_id)),
+            FileId::Inode {
+                device_id,
+                inode_number,
+            } => (device_id, inode_number),
+        })
+    }
+}
+
+/// A `FileId` may be 128 bits; the journal stores numbers, so fold it.
+#[cfg(windows)]
+fn fold_u128(value: u128) -> u64 {
+    let low = value as u64;
+    let high = (value >> 64) as u64;
+    low ^ high.rotate_left(17)
+}
+
+fn identity(path: &Path, meta: &Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = path;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        file_identity(path).ok()
+    }
+}
+
+/// Disk space charged to a file. Windows has no block count, so the apparent
+/// length is the closest available measure.
+fn allocated(meta: &Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.blocks().saturating_mul(512)
+    }
+    #[cfg(windows)]
+    {
+        meta.len()
+    }
 }
 
 fn real_dir_metadata(path: &Path) -> Option<Metadata> {
     let meta = fs::symlink_metadata(path).ok()?;
-    let ft = meta.file_type();
-    (ft.is_dir() && !ft.is_symlink()).then_some(meta)
+    crate::platform::directory(&meta).then_some(meta)
+}
+
+/// Serialise first-use schema creation. Unix locks the home directory itself;
+/// Windows cannot open a directory for locking, so it locks a sibling file.
+fn init_lock(home: &Path) -> Result<fs::File> {
+    #[cfg(unix)]
+    {
+        Ok(fs::File::open(home)?)
+    }
+    #[cfg(windows)]
+    {
+        Ok(fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(home.join(".registry-init"))?)
+    }
 }
 
 fn has_lockfile(root: &Path) -> bool {
@@ -743,12 +825,12 @@ fn status(entry: &Entry) -> &'static str {
         None if missing(root) => return "missing",
         None => return "changed",
     };
-    if identity(&root_meta) != entry.root_identity {
+    if identity(root, &root_meta) != Some(entry.root_identity) {
         return "changed";
     }
     let nm = root.join("node_modules");
     match real_dir_metadata(&nm) {
-        Some(meta) if entry.nm_identity == Some(identity(&meta)) && marked(root) => {
+        Some(meta) if entry.nm_identity == identity(&nm, &meta) && marked(root) => {
             if entry.stamp.is_some() {
                 "active"
             } else {
@@ -795,10 +877,15 @@ fn dir_alloc(path: &Path, seen: &mut HashSet<(u64, u64)>) -> (u64, usize) {
                 continue;
             }
         };
-        if !meta.file_type().is_file() || !seen.insert(identity(&meta)) {
+        if !meta.file_type().is_file() {
             continue;
         }
-        bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
+        if let Some(id) = identity(entry.path(), &meta)
+            && !seen.insert(id)
+        {
+            continue;
+        }
+        bytes = bytes.saturating_add(allocated(&meta));
     }
     (bytes, errors)
 }
@@ -901,7 +988,7 @@ mod tests {
             Some("stamp-1")
         );
 
-        let canonical = fs::canonicalize(project.path()).unwrap();
+        let canonical = crate::platform::canonicalize(project.path()).unwrap();
         assert_eq!(registry.roots().unwrap(), vec![canonical.clone()]);
         assert_eq!(
             registry
@@ -923,8 +1010,10 @@ mod tests {
         assert_eq!(registry.stamp(&home.path().join("absent")).unwrap(), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn allocation_dedupes_hardlinks_and_skips_symlinks() {
+        use std::os::unix::fs::MetadataExt;
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("file");
         fs::write(&file, vec![7u8; 64 * 1024]).unwrap();
@@ -937,6 +1026,7 @@ mod tests {
         // A second pass over the same inode adds nothing.
         assert_eq!(dir_alloc(dir.path(), &mut seen).0, 0);
     }
+    #[cfg(unix)]
     #[test]
     fn real_dir_metadata_rejects_symlinks() {
         let dir = tempfile::tempdir().unwrap();
@@ -956,7 +1046,7 @@ mod tests {
         let nm = project.path().join("node_modules");
         fs::create_dir(&nm).unwrap();
         let registry = Registry::open(home.path()).unwrap();
-        let root = utf8_path(&fs::canonicalize(project.path()).unwrap())
+        let root = utf8_path(&crate::platform::canonicalize(project.path()).unwrap())
             .unwrap()
             .to_owned();
 
@@ -1060,7 +1150,7 @@ mod tests {
         registry.clean(true, None, true).unwrap();
         assert_eq!(
             registry.roots().unwrap(),
-            vec![fs::canonicalize(alive.path()).unwrap()]
+            vec![crate::platform::canonicalize(alive.path()).unwrap()]
         );
     }
 }
