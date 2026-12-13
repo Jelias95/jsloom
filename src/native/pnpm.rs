@@ -28,7 +28,7 @@ pub fn import(bytes: &[u8], manifest: &Value) -> Result<Packages> {
     let importer = &importers["."];
     let mut pinned = graph::root_record(manifest)?;
     for group in graph::GROUPS {
-        let count = |v: &Value| v.as_object().map_or(0, |m| m.len());
+        let count = |v: &Value| v.as_object().map_or(0, serde_json::Map::len);
         ensure!(
             count(&importer[group]) == count(&manifest[group]),
             "{group} out of sync with pnpm lock"
@@ -79,7 +79,7 @@ pub fn import(bytes: &[u8], manifest: &Value) -> Result<Packages> {
     })?;
     for field in ["packages", "snapshots"] {
         ensure!(
-            lock[field].as_object().map_or(0, |m| m.len()) == used.len(),
+            lock[field].as_object().map_or(0, serde_json::Map::len) == used.len(),
             "unmapped pnpm {field} entries"
         );
     }

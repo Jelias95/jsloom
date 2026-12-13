@@ -194,7 +194,7 @@ fn supported(record: &Value) -> Result<bool> {
 }
 
 pub fn same_inputs(left: &Value, right: &Value) -> bool {
-    let empty = |v: &Value| v.is_null() || v.as_object().is_some_and(|m| m.is_empty());
+    let empty = |v: &Value| v.is_null() || v.as_object().is_some_and(serde_json::Map::is_empty);
     GROUPS
         .into_iter()
         .chain([PEERS, "peerDependenciesMeta"])

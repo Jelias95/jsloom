@@ -1,6 +1,6 @@
 [package]
 name = "jsloom"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -29,6 +29,21 @@ tar = { version = "0.4", default-features = false }
 tempfile = "3"
 unicode-width = "0.2"
 walkdir = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+allow_attributes = "deny"
+dbg_macro = "deny"
+exit = "deny"
+match_same_arms = "deny"
+redundant_clone = "deny"
+redundant_closure_for_method_calls = "deny"
+todo = "deny"
+unimplemented = "deny"
 
 [profile.release]
 strip = true

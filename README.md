@@ -26,7 +26,7 @@ First check `type -a jsl`: an unrelated linter uses the same command. Download t
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   cd "$tmp"
-  release=https://github.com/Jelias95/jsloom/releases/download/v2.1.0
+  release=https://github.com/Jelias95/jsloom/releases/download/v2.2.0
   curl -fLO "$release/jsl-linux-x86_64"
   curl -fLO "$release/SHA256SUMS"
   sha256sum -c SHA256SUMS
@@ -36,7 +36,7 @@ export PATH="$HOME/.local/bin:$PATH"
 jsl --version
 ```
 
-Expect `jsl 2.1.0`.
+Expect `jsl 2.2.0`.
 
 **From source:** in this repository, run `cargo install --locked --path .` with Rust 1.89+ and a C compiler for bundled SQLite. Put Cargo's bin directory on `PATH`. Linux arm64 is untested.
 
@@ -194,7 +194,7 @@ jsl sync --locked         # Install the imported graph
 jsl doctor
 ```
 
-Import supports npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, Yarn Classic v1 registry locks with strong integrity hashes, and flat text Bun v1/v2. Keep modern Yarn, binary Bun locks, workspace graphs, private registries, patches, Git dependencies, local tarballs, `prepare` and implicit `binding.gyp` builds on their original manager.
+Import supports npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, Yarn Classic v1 registry locks with strong integrity hashes, and Bun text locks v1/v2 including nested registry packages. Bun aliases are not supported. Keep modern Yarn, binary Bun locks, workspace graphs, private registries, patches, Git dependencies, local tarballs, `prepare` and implicit `binding.gyp` builds on their original manager.
 
 ### Approve install scripts
 
@@ -240,6 +240,8 @@ By default, data lives in `$XDG_DATA_HOME/jsloom` or `~/.local/share/jsloom`. Ov
 
 Native installs verify SHA-512 or SHA-256 content from the native store or JSLoom's npm cache. Larger graphs use up to eight staging workers. Files are cloned copy-on-write where supported, otherwise extracted as isolated writable copies.
 
+The SQLite registry keeps its write-ahead log between commands so every short-lived client doesn't need to checkpoint it. Don't delete `registry.db-wal` or copy only `registry.db` for a backup. Use SQLite's `.backup` command for a consistent registry snapshot.
+
 Some npm tarballs contain both `package/./dist/index.js` and `package/dist/index.js`. Native extraction keeps one regular file when the bytes and executable status agree. A conflicting entry stops staging instead of overwriting the first file. Both entries count toward archive limits.
 
 | Command | Effect |
@@ -278,9 +280,13 @@ GC gives runtimes and caches a 30-day grace period. It protects selected and exp
 
 ## Development
 
+Submit changes by pull request. The **JSLoom checks** gate requires formatting, lint, unit, model, integration, solver and real-manager jobs to pass on an up-to-date branch. Resolve review conversations before merging.
+
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
+uvx ruff@0.17.7 format --check tests bench
+uvx ruff@0.17.7 check tests bench
 cargo test --locked
 cargo build --locked --release
 export JSLOOM_BIN="$PWD/target/release/jsl"
@@ -288,14 +294,19 @@ python3 -B tests/agents.py
 python3 -B tests/native.py
 python3 tests/model.py
 uv run --no-project --with z3-solver==4.15.4.0 python tests/proofs.py
+for pm in npm pnpm yarn bun; do python3 -B tests/managers.py "$pm" || exit 1; done
 python3 bench/launch.py --binary "$JSLOOM_BIN" --projects 100 --runs 21
 ```
 
-Integration tests need Git, Python 3 and a real Node distribution with npm. The benchmark reports warm launch median and p95, not cold installation time. Add `--baseline /path/to/older/jsl` to interleave versions.
+Integration tests need Git, Python 3 and a real Node distribution with npm. The [migration matrix](tests/managers.py) additionally needs network access and the selected tools on `PATH`; see the [CI workflow](.github/workflows/ci.yml) for versions.
+
+`bench/launch.py` reports warm launch median and p95. For installation comparisons, run `python3 -B bench/prepare.py /path/to/bun-project --binary "$JSLOOM_BIN" --runs 11` with Bun and GNU time installed. It copies only `package.json` and `bun.lock` into temporary directories, warms isolated caches, then reports median fresh and already-prepared times and peak RSS from separate fresh runs. Use a standalone supported graph. Both benchmarks accept `--baseline /path/to/older/jsl` for interleaved comparisons.
 
 **Code map:** [commands](src/cli.rs) · [selection and freshness](src/project.rs) · [execution](src/backend.rs) · [compatibility](src/manager.rs) · [native installer](src/native/install.rs) · [hook policy](src/native/hooks.rs) · [publication and recovery](src/native/publication.rs) · [registry](src/registry.rs)
 
-The [lease model](tests/model.py) explores concurrent launches, edits and collection. [Z3 checks](tests/proofs.py) cover file exchange and recovery invariants and compare the CLI with an independent peer solver on 144 graphs. These checks assume atomic filesystem operations, SQLite transactions and kernel locks. They aren't a proof of the whole implementation.
+The [lease model](tests/model.py) explores 419 reachable states with concurrent launchers, an editor, a disposable process tree and garbage collection. Removing the preparation gate or lease inheritance must produce counterexamples. [Z3 checks](tests/proofs.py) cover file exchange and recovery invariants, compare the real CLI against 144 peer graphs and 360 migration cases, and detect the removal of each of six migration guards. The migration cases vary source identity, lock bytes, manifest drift, native edits, direction and preview mode.
+
+These are bounded models and differential tests, not a proof of the entire implementation. They assume atomic filesystem operations, SQLite transactions and kernel locks. The [native integration suite](tests/native.py) also kills a live installer after publication and checks recovery of the previous files and dependency tree.
 
 Regression fixtures draw on [npm ci](https://github.com/npm/cli/blob/latest/test/lib/commands/ci.js), [pnpm lock import](https://github.com/pnpm/pnpm/blob/main/pnpm/crates/lockfile-import/src/npm/tests.rs), [removed optional dependencies](https://github.com/npm/cli/issues/10442), [platform packages](https://github.com/npm/cli/issues/10043) and [alias ambiguity](https://github.com/pnpm/pnpm/issues/18903).
 

@@ -1,8 +1,32 @@
-use super::{NAME, graph, hooks, install, manifest, migrate, publication, read_lock, store};
+use super::{LOCK, Lock, NAME, graph, hooks, manifest, migrate, publication, read_lock, store};
 use crate::{project::Project, registry::Registry, session::ProjectGuard};
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{env, path::Path};
+use std::{collections::BTreeSet, env, path::Path};
+
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    key: String,
+    packages: usize,
+    hardlink: bool,
+    target: String,
+}
+
+impl Receipt {
+    fn report(&self, root: &Path, state: &str, machine: bool) -> Result<()> {
+        if machine {
+            crate::json(&serde_json::json!({
+                "root": root, "state": state, "packages": self.packages,
+                "key": self.key, "hardlink": self.hardlink
+            }))
+        } else {
+            println!("{}: {state} ({} packages)", root.display(), self.packages);
+            Ok(())
+        }
+    }
+}
 
 pub struct Preparation<'a> {
     pub home: &'a Path,
@@ -14,10 +38,8 @@ pub struct Preparation<'a> {
 }
 
 impl Preparation<'_> {
-    pub fn apply(&self, checkout: Option<(&Registry, &ProjectGuard)>, machine: bool) -> Result<()> {
+    fn inputs(&self) -> Result<Value> {
         let root = &self.project.root;
-        let stamp = || self.project.stamp(self.runtime, self.manager);
-        let original = stamp()?;
         let data = manifest(root)?;
         ensure!(
             data.get("patchedDependencies").is_none()
@@ -40,12 +62,18 @@ impl Preparation<'_> {
         let mut hooks = hooks::Plan::default();
         hooks.collect("", &data)?;
         hooks.authorize(&[], self.hardlink, self.offline)?;
-        let lock = if self.project.manager == NAME {
-            read_lock(root)?
+        Ok(data)
+    }
+
+    fn lock(&self, data: &Value) -> Result<Lock> {
+        if self.project.manager == NAME {
+            read_lock(&self.project.root)
         } else {
-            migrate::import(root, &data)?
-        };
-        let active = graph::validate(&data, &lock.packages)?;
+            migrate::import(&self.project.root, data)
+        }
+    }
+
+    fn install(&self, lock: &Lock, active: &BTreeSet<&str>, target: &Path) -> Result<()> {
         ensure!(
             lock.packages.values().all(|v| v["link"] != true),
             "local links require jsl sync"
@@ -55,14 +83,51 @@ impl Preparation<'_> {
             hardlink: self.hardlink,
             reuse: true,
         };
-        let stage = |target: &Path| -> Result<()> {
-            let builds =
-                store::materialize(self.home, root, &lock.packages, &active, target, options)?;
-            builds.authorize(&[], self.hardlink, self.offline)
-        };
-        let Some((db, guard)) = checkout else {
-            return stage(root);
-        };
+        let builds = store::materialize(
+            self.home,
+            &self.project.root,
+            &lock.packages,
+            active,
+            target,
+            options,
+        )?;
+        builds.authorize(&[], self.hardlink, self.offline)
+    }
+
+    pub fn snapshot(&self) -> Result<()> {
+        let data = self.inputs()?;
+        let lock = self.lock(&data)?;
+        let active = graph::validate(&data, &lock.packages)?;
+        self.install(&lock, &active, &self.project.root)
+    }
+
+    pub fn checkout(&self, db: &Registry, guard: &ProjectGuard, machine: bool) -> Result<()> {
+        let root = &self.project.root;
+        let stamp = || self.project.stamp(self.runtime, self.manager);
+        let original = stamp()?;
+        let data = self.inputs()?;
+        let target = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+        let saved = db
+            .prepared(root)?
+            .and_then(|raw| serde_json::from_str::<Receipt>(&raw).ok());
+        if let Some(receipt) = &saved
+            && receipt.target == target
+            && receipt.hardlink == self.hardlink
+            && db.current(root, &original)?
+        {
+            let file = if self.project.manager == NAME {
+                LOCK
+            } else {
+                migrate::source(root)?
+            };
+            ensure!(
+                root.join(file).symlink_metadata()?.is_file(),
+                "{file} must be a regular file"
+            );
+            return receipt.report(root, "current", machine);
+        }
+        let lock = self.lock(&data)?;
+        let active = graph::validate(&data, &lock.packages)?;
         let mut hash = Sha256::new();
         serde_json::to_writer(
             &mut hash,
@@ -77,43 +142,41 @@ impl Preparation<'_> {
             ),
         )?;
         let key = format!("{:x}", hash.finalize());
-        let report = |state: &str| -> Result<()> {
-            if machine {
-                crate::json(
-                    &serde_json::json!({"root":root,"state":state,"packages":active.len(),"key":key,"hardlink":self.hardlink}),
-                )
-            } else {
-                println!("{}: {state} ({} packages)", root.display(), active.len());
-                Ok(())
-            }
+        let receipt = Receipt {
+            key,
+            packages: active.len(),
+            hardlink: self.hardlink,
+            target,
+        };
+        let record = || {
+            db.record_prepared(
+                root,
+                self.runtime,
+                self.manager,
+                &original,
+                Some(&serde_json::to_string(&receipt)?),
+            )
         };
         let check = || -> Result<()> {
-            ensure!(
-                !install::unmanaged(root, db)?,
-                "unmanaged or replaced node_modules; move it aside before preparing"
-            );
             ensure!(
                 stamp()? == original,
                 "project changed during preparation; retry"
             );
             Ok(())
         };
-        check()?;
-        let record = || db.record_prepared(root, self.runtime, self.manager, &original, Some(&key));
-        if root.join("node_modules").is_dir() && db.prepared(root)?.as_ref() == Some(&key) {
-            if !db.current(root, &original)? {
-                guard.exclusive(root)?;
-                record()?;
-            }
-            return report("current");
-        }
         guard.exclusive(root)?;
-        let temp = tempfile::Builder::new()
-            .prefix(".jsloom-stage-")
-            .tempdir_in(root)?;
-        stage(temp.path())?;
+        if saved.is_some_and(|r| r.key == receipt.key)
+            && root.join("node_modules").is_dir()
+            && !publication::unmanaged(root, db)?
+        {
+            check()?;
+            record()?;
+            return receipt.report(root, "current", machine);
+        }
+        let temp = publication::stage(root, db)?;
+        self.install(&lock, &active, temp.path())?;
         check()?;
         publication::publish(root, temp, &["node_modules"], db, || Ok(()), record)?;
-        report("prepared")
+        receipt.report(root, "prepared", machine)
     }
 }

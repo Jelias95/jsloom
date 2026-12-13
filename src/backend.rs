@@ -99,7 +99,7 @@ pub fn isolated(home: &Path, project: &Project, action: &Action) -> Result<Comma
         offline: *offline,
         hardlink: false,
     }
-    .apply(None, false)?;
+    .snapshot()?;
     backend.launch(home, &node, project, action)
 }
 
@@ -171,7 +171,7 @@ pub fn execute(
             offline: *offline,
             hardlink: *hardlink,
         }
-        .apply(Some((&db, &guard)), *json)?;
+        .checkout(&db, &guard, *json)?;
         return Ok(ExitCode::SUCCESS);
     }
     let warm = launch && db.current(root, &project.stamp(&node.version, backend.id())?)?;

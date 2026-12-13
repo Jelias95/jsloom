@@ -6,6 +6,41 @@ fn package(name: &str, version: &str) -> Value {
 }
 
 #[test]
+fn bun_preserves_scoped_nested_versions_and_rejects_ambiguous_paths() -> Result<()> {
+    let sri = format!("sha256-{}=", "A".repeat(43));
+    let root = json!({"dependencies":{"@org/tool":"1", "@org/lib":"1"}});
+    let mut raw = json!({
+        "lockfileVersion": 2,
+        "workspaces": {"": root},
+        "packages": {
+            "@org/tool": ["@org/tool@1.0.0", "", {"dependencies":{"@org/lib":"2"}}, sri],
+            "@org/lib": ["@org/lib@1.0.0", "", {}, sri],
+            "@org/tool/@org/lib": ["@org/lib@2.0.0", "", {}, sri]
+        }
+    });
+    let packages = bun::import(&encode(&raw)?)?;
+    graph::validate(&root, &packages)?;
+    let (_, nested) = graph::lookup(&packages, "node_modules/@org/tool", "@org/lib").unwrap();
+    assert_eq!(nested["version"], "2.0.0");
+    let entry = raw["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("@org/tool/@org/lib")
+        .unwrap();
+    for key in [
+        "@org/tool//lib",
+        "@org/tool/../@org/lib",
+        "@org/tool/alias",
+        "@bad",
+    ] {
+        raw["packages"][key] = entry.clone();
+        assert!(bun::import(&encode(&raw)?).is_err(), "{key}");
+        raw["packages"].as_object_mut().unwrap().remove(key);
+    }
+    Ok(())
+}
+
+#[test]
 fn scoped_nested_versions_follow_the_nearest_ancestor() -> Result<()> {
     let manifest = json!({"dependencies":{"@org/app":"*","lib":"1"}});
     let mut app = package("@org/app", "1.0.0");

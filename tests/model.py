@@ -1,4 +1,4 @@
-"""Exhaust the session protocol for two launchers, one editor and GC."""
+"""Exhaust two launchers, one editor, a disposable process tree and GC."""
 
 from collections import deque
 from dataclasses import dataclass, replace
@@ -20,17 +20,46 @@ GATE = {P.PREPARE, P.INSTALL, P.DOWNGRADE, P.MUTATE}
 WRITE = {P.INSTALL, P.MUTATE}
 
 
+class Snapshot(IntEnum):
+    ABSENT = auto()
+    STAGING = auto()
+    RUNNING = auto()
+    ORPHAN_RUNNING = auto()
+    ABANDONED = auto()
+
+
 @dataclass(frozen=True)
 class State:
     actors: tuple = (P.IDLE,) * 3
     ready: bool = False
     gc: bool = False
+    snapshot: Snapshot = Snapshot.ABSENT
 
-    def steps(self, hold_gate, inherit):
+    def steps(self, hold_gate, inherit, child_lease):
         if self.gc:
-            yield "GC exit", replace(self, gc=False)
+            yield "GC exit", replace(self, gc=False, snapshot=Snapshot.ABSENT)
             return
-        if all(p == P.IDLE or (not inherit and p == P.RUN) for p in self.actors):
+        if self.snapshot == Snapshot.ABSENT:
+            yield "archive", replace(self, snapshot=Snapshot.STAGING)
+        elif self.snapshot == Snapshot.STAGING:
+            yield (
+                "parent killed before exec",
+                replace(self, snapshot=Snapshot.ABANDONED),
+            )
+            yield "exec", replace(self, snapshot=Snapshot.RUNNING)
+        elif self.snapshot == Snapshot.RUNNING:
+            yield "wait and cleanup", replace(self, snapshot=Snapshot.ABSENT)
+            yield "parent killed", replace(self, snapshot=Snapshot.ORPHAN_RUNNING)
+        elif self.snapshot == Snapshot.ORPHAN_RUNNING:
+            yield "child exit", replace(self, snapshot=Snapshot.ABANDONED)
+
+        parent = self.snapshot in (Snapshot.STAGING, Snapshot.RUNNING)
+        inherited = child_lease and self.snapshot == Snapshot.ORPHAN_RUNNING
+        if (
+            not parent
+            and not inherited
+            and all(p == P.IDLE or (not inherit and p == P.RUN) for p in self.actors)
+        ):
             yield "GC begin", replace(self, gc=True)
         for i, phase in enumerate(self.actors):
             others = set(self.actors[:i] + self.actors[i + 1 :])
@@ -39,7 +68,9 @@ class State:
             def move(target, ready=self.ready, i=i):
                 actors = list(self.actors)
                 actors[i] = target
-                return f"{i}:{target.name}", State(tuple(actors), ready)
+                return f"{i}:{target.name}", replace(
+                    self, actors=tuple(actors), ready=ready
+                )
 
             if phase != P.IDLE:
                 yield move(P.IDLE)
@@ -64,6 +95,8 @@ class State:
 
     def violation(self):
         writes = sum(p in WRITE for p in self.actors)
+        if self.gc and self.snapshot not in (Snapshot.ABSENT, Snapshot.ABANDONED):
+            return "collection of a live snapshot"
         if self.gc and any(p != P.IDLE for p in self.actors):
             return "collection during use"
         if writes > 1 or (writes and P.RUN in self.actors):
@@ -73,14 +106,14 @@ class State:
         return None
 
 
-def explore(hold_gate=True, inherit=True):
+def explore(hold_gate=True, inherit=True, child_lease=True):
     queue = deque([(State(), ())])
     seen = {State()}
     while queue:
         state, path = queue.popleft()
         if error := state.violation():
             return seen, error, path
-        for action, successor in state.steps(hold_gate, inherit):
+        for action, successor in state.steps(hold_gate, inherit, child_lease):
             if successor not in seen:
                 seen.add(successor)
                 queue.append((successor, (*path, action)))
@@ -93,10 +126,17 @@ if __name__ == "__main__":
         raise AssertionError((problem, trace))
     if not any(s.actors.count(P.RUN) == 2 for s in states):
         raise AssertionError("parallel readers unreachable")
+    if not any(s.gc and s.snapshot == Snapshot.ABANDONED for s in states):
+        raise AssertionError("abandoned snapshot cleanup unreachable")
+    if not any(
+        s.snapshot == Snapshot.ORPHAN_RUNNING and P.RUN in s.actors for s in states
+    ):
+        raise AssertionError("concurrent orphan and launcher unreachable")
     print(f"{len(states)} reachable states, no safety violations")
     for options, expected in [
         ({"hold_gate": False}, "launched after invalidation"),
         ({"inherit": False}, "collection during use"),
+        ({"child_lease": False}, "collection of a live snapshot"),
     ]:
         _, problem, trace = explore(**options)
         if problem != expected:

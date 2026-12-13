@@ -21,7 +21,9 @@ class ProjectCase(unittest.TestCase):
         self.app = self.base / "test app"
         self.app.mkdir()
         self.home = self.base / "jsloom"
-        self.env = dict(os.environ, JSLOOM_HOME=str(self.home), npm_config_offline="true")
+        self.env = dict(
+            os.environ, JSLOOM_HOME=str(self.home), npm_config_offline="true"
+        )
         self.version = sp.check_output(
             ["node", "-p", "process.versions.node"], text=True
         ).strip()
