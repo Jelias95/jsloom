@@ -1,24 +1,116 @@
-name: Rust
-on: [push, pull_request]
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  check:
+  lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: python3 tests/model.py
       - run: cargo fmt --check
+      - run: |
+          python3 -m venv "$RUNNER_TEMP/lint"
+          source "$RUNNER_TEMP/lint/bin/activate"
+          pip install --disable-pip-version-check ruff==0.17.7
+          ruff format --check tests bench
+          ruff check tests bench
       - run: cargo clippy --locked --all-targets -- -D warnings
+
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - run: python3 tests/model.py
       - run: cargo test --locked
-      - uses: actions/setup-node@v7
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - run: cargo build --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: jsl
+          path: target/debug/jsl
+          if-no-files-found: error
+          retention-days: 1
+
+  integration:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [agents, native, proofs]
+    steps:
+      - *checkout
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
-      - run: cargo build --locked
-      - run: python3 tests/agents.py
-      - run: python3 -B tests/native.py
-      - run: python3 -m venv "$RUNNER_TEMP/proofs"
-      - run: '"$RUNNER_TEMP/proofs/bin/pip" install --disable-pip-version-check z3-solver==4.15.4.0'
-      - run: '"$RUNNER_TEMP/proofs/bin/python" tests/proofs.py'
+          package-manager-cache: false
+      - &binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: jsl
+          path: target/debug
+      - &executable
+        run: chmod +x target/debug/jsl
+      - if: matrix.suite == 'proofs'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/proofs"
+          "$RUNNER_TEMP/proofs/bin/pip" install --disable-pip-version-check z3-solver==4.15.4.0
+          echo "$RUNNER_TEMP/proofs/bin" >> "$GITHUB_PATH"
+      - run: python3 -B tests/${{ matrix.suite }}.py
+
+  migration:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        manager: [npm, pnpm, yarn, bun]
+    steps:
+      - *checkout
+      - *node
+      - *binary
+      - *executable
+      - run: |
+          npm install --prefix "$RUNNER_TEMP/managers" --no-audit --no-fund --ignore-scripts \
+            pnpm@10.34.10 yarn@1.22.22 @oven/bun-linux-x64@1.4.5
+          echo "$RUNNER_TEMP/managers/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/managers/node_modules/@oven/bun-linux-x64/bin" >> "$GITHUB_PATH"
+          echo "BUN_INSTALL=$RUNNER_TEMP/managers/node_modules/@oven/bun-linux-x64" >> "$GITHUB_ENV"
+      - run: python3 -B tests/managers.py ${{ matrix.manager }}
+
+  required:
+    name: JSLoom checks
+    if: always()
+    needs: [lint, unit, build, integration, migration]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: jq -e 'length > 0 and all(. == "success")' <<< "$RESULTS"

@@ -298,7 +298,7 @@ mod tests {
         let nvm_prefix = nvm_root(&nvm, "20.19.0", Some("Iron"));
         let system = temp.path().join("system");
         fake(&system, "22.1.0", None);
-        let roots = [(nvm, Layout::Nvm), (system.clone(), Layout::System)];
+        let roots = [(nvm, Layout::Nvm), (system, Layout::System)];
 
         assert_eq!(
             resolve_in(&roots, &spec("20")).map(|node| node.bin),

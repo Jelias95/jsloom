@@ -385,14 +385,13 @@ impl App {
         let len = self.view.len();
         let last = len.saturating_sub(1);
         match key.code {
-            KeyCode::Char('q') => self.quit = true,
             KeyCode::Esc if self.scope.is_some() || !self.filter.is_empty() => {
                 let keep = self.keep();
                 self.scope = None;
                 self.filter.clear();
                 self.rebuild(keep.as_deref());
             }
-            KeyCode::Esc => self.quit = true,
+            KeyCode::Esc | KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('j') | KeyCode::Down => self.selected = (self.selected + 1).min(last),
             KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::PageDown => self.selected = (self.selected + self.page).min(last),

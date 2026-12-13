@@ -697,9 +697,7 @@ fn real_dir_metadata(path: &Path) -> Option<Metadata> {
 
 fn has_lockfile(root: &Path) -> bool {
     crate::project::LOCKS.iter().any(|(name, _)| {
-        fs::symlink_metadata(root.join(name))
-            .map(|m| m.file_type().is_file())
-            .unwrap_or(false)
+        fs::symlink_metadata(root.join(name)).is_ok_and(|m| m.is_file())
     })
 }
 
@@ -709,9 +707,7 @@ fn marked(root: &Path) -> bool {
 }
 
 fn pnp_marker(root: &Path) -> bool {
-    fs::symlink_metadata(root.join(PNP_MARKER))
-        .map(|m| m.file_type().is_file())
-        .unwrap_or(false)
+    fs::symlink_metadata(root.join(PNP_MARKER)).is_ok_and(|m| m.is_file())
 }
 
 fn utf8_path(path: &Path) -> Result<&str> {
@@ -753,11 +749,10 @@ fn status(entry: &Entry) -> &'static str {
                 "incomplete"
             }
         }
-        Some(_) => "changed",
         None if pnp_marker(root) && entry.nm_identity.is_none() => "ready (pnp)",
         None if missing(&nm) && !entry.synced && entry.stamp.is_some() => "ready (empty)",
         None if missing(&nm) => "sleeping",
-        None => "changed",
+        _ => "changed",
     }
 }
 
