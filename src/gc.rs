@@ -319,13 +319,10 @@ fn remove_node(path: &Path, version: &str, apply: bool) -> Result<bool> {
 
 fn provisioned_version(dir: &Path, name: &str) -> Option<String> {
     let bin = dir.join("node_modules/.bin");
-    // Windows package bins are `.cmd` shims; Unix installs real files.
-    let bin_name = if cfg!(windows) {
-        format!("{name}.cmd")
-    } else {
-        name.to_owned()
-    };
-    if fs::symlink_metadata(bin.join(&bin_name)).is_err() {
+    if crate::manager::executable(&bin, name)
+        .symlink_metadata()
+        .is_err()
+    {
         return None;
     }
     let marker = bin.join(".jsloom-version");
@@ -436,7 +433,6 @@ fn prune_cache(home: &Path, now: SystemTime, apply: bool, bun_safe: bool) -> Res
     Ok(removed)
 }
 
-/// neither followed nor counted: removing the tree unlinks them in place.
 fn tree_idle(root: &Path, now: SystemTime) -> bool {
     if real_dir(root).is_none() {
         return false;
@@ -735,7 +731,7 @@ mod tests {
                 .join(format!("bun-{label}-{}", hash.to_string().repeat(64)));
             let bin = dir.join("node_modules/.bin");
             fs::create_dir_all(&bin).unwrap();
-            let shim = if cfg!(windows) { "bun.cmd" } else { "bun" };
+            let shim = if cfg!(windows) { "bun.exe" } else { "bun" };
             fs::write(bin.join(shim), b"x").unwrap();
             fs::write(bin.join(".jsloom-version"), version).unwrap();
             dir

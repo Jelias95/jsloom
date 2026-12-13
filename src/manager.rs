@@ -14,8 +14,7 @@ pub fn check(status: ExitStatus, action: &str) -> Result<()> {
     Ok(())
 }
 
-fn executable(bin: &Path, program: &str) -> PathBuf {
-    let path = bin.join(program);
+pub(crate) fn executable(bin: &Path, program: &str) -> PathBuf {
     #[cfg(windows)]
     {
         let exe = bin.join(format!("{program}.exe"));
@@ -27,7 +26,7 @@ fn executable(bin: &Path, program: &str) -> PathBuf {
             return script;
         }
     }
-    path
+    bin.join(program)
 }
 
 pub fn command(home: &Path, node: &Node, bin: &Path, program: &str) -> Result<Command> {
@@ -230,13 +229,11 @@ fn bun_version(home: &Path, path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let meta = path.metadata().ok()?;
     #[cfg(windows)]
-    let key = format!(
-        "{:?}:{:?}:{}",
-        crate::registry::identity(path, &meta)?,
-        meta.modified().ok()?,
-        meta.len()
-    )
-    .replace(' ', "");
+    let key = {
+        use std::os::windows::fs::MetadataExt;
+        let (volume, id) = crate::registry::identity(path, &meta)?;
+        format!("{volume}:{id}:{}:{}", meta.last_write_time(), meta.len())
+    };
     #[cfg(unix)]
     let key = format!(
         "{}:{}:{}:{}",
@@ -281,24 +278,15 @@ impl Manager {
         {
             return None;
         }
+        let user = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let bin = env::var_os("BUN_INSTALL")
             .map(PathBuf::from)
-            .or_else(|| {
-                Some(
-                    PathBuf::from(env::var_os(if cfg!(windows) {
-                        "USERPROFILE"
-                    } else {
-                        "HOME"
-                    })?)
-                    .join(".bun"),
-                )
-            })?
+            .or_else(|| env::var_os(user).map(|path| PathBuf::from(path).join(".bun")))?
             .join("bin");
         let executable = executable(&bin, "bun");
         if !bin.is_absolute()
             || !executable.is_file()
-            || crate::platform::canonicalize(&executable).ok()?
-                == crate::platform::canonicalize(env::current_exe().ok()?).ok()?
+            || crate::platform::canonicalize(&executable).ok()? == env::current_exe().ok()?
         {
             return None;
         }

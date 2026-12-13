@@ -78,6 +78,19 @@ def cycle(binary, base, system):
     assert "checked" in jsl("run", "check", "two words").splitlines()
     assert (manifest.read_bytes(), source.read_bytes()) == original
 
+    tools = {"bun": "1.4.5", "pnpm": "12.29.0"}
+    if not system:
+        tools["deno"] = "2.9.9"
+    for name, version in tools.items():
+        spec = f"{name}@{version}"
+        label, location = jsl("install", spec).split(" ", 1)
+        assert label == spec
+        exe = Path(location) / (name + (".exe" if os.name == "nt" else ""))
+        output = subprocess.check_output(
+            [exe, "--version"], cwd=base, env=env, text=True
+        )
+        assert version in output.splitlines()[0].split()
+
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="jsl desktop ") as tmp:
