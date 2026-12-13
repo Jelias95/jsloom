@@ -17,82 +17,7 @@ fn npm(bytes: &[u8]) -> Result<Packages> {
     )?)
 }
 
-fn bun_peers(record: &mut Value) -> Result<()> {
-    let fields = record.as_object_mut().context("invalid Bun metadata")?;
-    let Some(peers) = fields.remove("optionalPeers") else {
-        return Ok(());
-    };
-    for peer in peers.as_array().context("invalid Bun optionalPeers")? {
-        let name = peer.as_str().context("invalid optional peer name")?;
-        ensure!(
-            record["peerDependencies"][name].is_string(),
-            "undeclared optional peer {name}"
-        );
-        if record["peerDependenciesMeta"][name]["optional"] == true {
-            continue;
-        }
-        ensure!(
-            record
-                .get("peerDependenciesMeta")
-                .is_none_or(Value::is_object)
-                && record["peerDependenciesMeta"].get(name).is_none(),
-            "conflicting optional peer metadata for {name}"
-        );
-        record["peerDependenciesMeta"][name] = json!({"optional":true});
-    }
-    Ok(())
-}
-
-fn bun(bytes: &[u8]) -> Result<Packages> {
-    let mut lock: Value = serde_yaml_ng::from_slice(bytes)?;
-    ensure!(
-        matches!(lock["lockfileVersion"].as_u64(), Some(1 | 2))
-            && lock["workspaces"].as_object().is_some_and(|m| m.len() == 1),
-        "unsupported Bun lock or workspace"
-    );
-    for field in [
-        "overrides",
-        "patchedDependencies",
-        "trustedDependencies",
-        "resolutions",
-    ] {
-        ensure!(lock.get(field).is_none(), "unsupported Bun {field}");
-    }
-    let mut root = lock["workspaces"]
-        .get_mut("")
-        .context("missing Bun root")?
-        .take();
-    bun_peers(&mut root)?;
-    let mut packages = Packages::from([(String::new(), root)]);
-    for (name, tuple) in lock["packages"]
-        .as_object_mut()
-        .context("invalid Bun packages")?
-    {
-        ensure!(
-            tuple.as_array().is_some_and(|a| a.len() == 4),
-            "invalid Bun record {name}"
-        );
-        let version = tuple[0]
-            .as_str()
-            .and_then(|s| s.strip_prefix(name.as_str()))
-            .and_then(|s| s.strip_prefix('@'))
-            .context("unsupported nested or aliased Bun package")?
-            .to_owned();
-        ensure!(
-            graph::valid_name(name) && tuple[1] == "" && tuple[2].is_object(),
-            "unsupported Bun package {name}"
-        );
-        let mut record = tuple[2].take();
-        bun_peers(&mut record)?;
-        record["resolved"] = super::store::url(name, &version).into();
-        record["version"] = version.into();
-        record["integrity"] = tuple[3].take();
-        packages.insert(graph::child("", name), record);
-    }
-    Ok(packages)
-}
-
-pub(super) fn import(root: &Path, manifest: &Value) -> Result<Lock> {
+pub(super) fn source(root: &Path) -> Result<&'static str> {
     let mut files = crate::project::LOCKS
         .iter()
         .map(|(file, _)| *file)
@@ -104,6 +29,11 @@ pub(super) fn import(root: &Path, manifest: &Value) -> Result<Lock> {
         files.next().is_none(),
         "multiple original lockfiles; choose one before migration"
     );
+    Ok(source)
+}
+
+pub(super) fn import(root: &Path, manifest: &Value) -> Result<Lock> {
+    let source = source(root)?;
     let bytes = read(root, source)?;
     let packages = match source {
         "package-lock.json" | "npm-shrinkwrap.json" => {
@@ -112,7 +42,7 @@ pub(super) fn import(root: &Path, manifest: &Value) -> Result<Lock> {
             packages
         }
         "pnpm-lock.yaml" => pnpm::import(&bytes, manifest)?,
-        "bun.lock" => bun(&bytes)?,
+        "bun.lock" => super::bun::import(&bytes)?,
         "yarn.lock" => super::yarn::import(&bytes, manifest)?,
         _ => bail!("cannot safely translate {source}; keep using compatibility mode"),
     };
@@ -183,7 +113,7 @@ pub fn migrate(
             }
         }
     }
-    let move_modules = !rollback && super::install::unmanaged(root, db)?;
+    let move_modules = !rollback && super::publication::unmanaged(root, db)?;
     let (from, to) = if rollback {
         let current = super::read_lock(root)?;
         ensure!(

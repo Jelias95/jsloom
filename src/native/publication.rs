@@ -12,6 +12,28 @@ use std::{
 use tempfile::TempDir;
 
 const MODULES: &str = "node_modules";
+const STAGE_PREFIX: &str = ".jsloom-stage-";
+
+pub(super) fn unmanaged(root: &Path, db: &Registry) -> Result<bool> {
+    let modules = root.join(MODULES);
+    Ok(modules.is_symlink()
+        || (modules.try_exists()? && (!modules.is_dir() || db.stamp(root)?.is_none())))
+}
+
+fn require_owned(root: &Path, db: &Registry) -> Result<()> {
+    ensure!(
+        !unmanaged(root, db)?,
+        "unmanaged or replaced node_modules: move it aside before installing"
+    );
+    Ok(())
+}
+
+pub(super) fn stage(root: &Path, db: &Registry) -> Result<TempDir> {
+    require_owned(root, db)?;
+    Ok(tempfile::Builder::new()
+        .prefix(STAGE_PREFIX)
+        .tempdir_in(root)?)
+}
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Identity {
@@ -101,7 +123,7 @@ impl Journal {
                 && self
                     .stage
                     .file_name()
-                    .is_some_and(|s| s.as_encoded_bytes().starts_with(b".jsloom-stage-"))
+                    .is_some_and(|s| s.as_encoded_bytes().starts_with(STAGE_PREFIX.as_bytes()))
                 && identity(root, true)?.as_ref() == Some(&self.root_id)
                 && identity(&self.stage, true)?.as_ref() == Some(&self.stage_id),
             "checkout or staging directory replaced; inspect {}",
@@ -153,6 +175,7 @@ pub(super) fn publish(
     before_commit: impl FnOnce() -> Result<()>,
     record: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    require_owned(root, db)?;
     let journal = Journal::prepare(root, temp, files, db)?;
     let result = journal
         .changes
@@ -178,7 +201,7 @@ mod tests {
 
     fn fixture(root: &Path, existing: bool) -> Result<TempDir> {
         let stage = tempfile::Builder::new()
-            .prefix(".jsloom-stage-")
+            .prefix(STAGE_PREFIX)
             .tempdir_in(root)?;
         for name in [MANIFEST, LOCK] {
             fs::write(root.join(name), "original")?;

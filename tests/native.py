@@ -5,13 +5,14 @@ import concurrent.futures
 import hashlib
 import io
 import json
+import selectors
 import shutil
 import sqlite3
 import subprocess
 import tarfile
 import unittest
 
-from agents import ProjectCase
+from agents import JSL, ProjectCase
 
 
 class NativeTests(ProjectCase):
@@ -96,6 +97,61 @@ class NativeTests(ProjectCase):
         self.assertFalse(tool.stat().st_mode & 0o222)
         self.assertEqual(prepare(self.app)["state"], "prepared")
         self.assertTrue(tool.stat().st_mode & 0o200)
+
+    def test_prepare_rechecks_ownership_and_non_content_inputs_on_cache_hit(self):
+        self.fixture()
+        self.jsl("prepare", "--offline")
+        original = self.source.rename(self.app / "original")
+        self.source.symlink_to(original)
+        self.jsl("prepare", "--offline", code=1)
+        self.source.unlink()
+        original.rename(self.source)
+        config = self.app / "binding.gyp"
+        config.touch()
+        self.jsl("prepare", "--offline", code=1)
+        config.unlink()
+        self.modules.rename(self.app / "backup")
+        self.modules.mkdir()
+        sentinel = self.modules / "keep"
+        sentinel.write_text("unmanaged")
+        self.jsl("prepare", "--offline", code=1)
+        self.assertEqual(sentinel.read_text(), "unmanaged")
+
+    def test_process_death_during_root_hook_recovers_previous_tree_and_lock(self):
+        self.fixture()
+        self.jsl("migrate")
+        self.jsl("sync", "--offline")
+        data = json.loads(self.manifest.read_text())
+        data["scripts"]["postinstall"] = "echo published; read -r answer"
+        self.manifest.write_text(json.dumps(data))
+        inputs = {p: p.read_bytes() for p in (self.manifest, self.source, self.lock)}
+        original = self.modules.stat().st_ino
+        with subprocess.Popen(
+            [JSL, "remove", "--allow-build", "root", "@sample/tool"],
+            cwd=self.app,
+            env=self.env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as child:
+            try:
+                with selectors.DefaultSelector() as ready:
+                    ready.register(child.stdout, selectors.EVENT_READ)
+                    self.assertTrue(ready.select(timeout=15))
+                self.assertEqual(child.stdout.readline(), b"published\n")
+                self.assertNotEqual(self.modules.stat().st_ino, original)
+            finally:
+                child.kill()
+                child.stdin.close()
+                child.wait(timeout=10)
+        self.assertEqual(
+            json.loads(self.jsl("info", "--json").stdout)["status"], "interrupted"
+        )
+        self.jsl("run", "--no-sync", "test", code=1)
+        self.jsl("sync", "--offline", code=1)
+        self.assertEqual(inputs, {p: p.read_bytes() for p in inputs})
+        self.assertEqual(self.modules.stat().st_ino, original)
+        self.assertTrue((self.modules / ".bin/hello").exists())
+        self.assertFalse(list(self.app.glob(".jsloom-stage-*")))
 
     def test_large_package_detects_changed_cache_before_replacing_tree(self):
         self.fixture(extra={f"dir/{i}": str(i) for i in range(300)})

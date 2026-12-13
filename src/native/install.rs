@@ -53,11 +53,6 @@ fn edit(root: &Path, data: &mut Value, action: &Action) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn unmanaged(root: &Path, db: &Registry) -> Result<bool> {
-    let nm = root.join("node_modules");
-    Ok(nm.is_symlink() || (nm.try_exists()? && (!nm.is_dir() || db.stamp(root)?.is_none())))
-}
-
 pub fn sync(
     home: &Path,
     node: &crate::node::Node,
@@ -130,22 +125,12 @@ pub fn sync(
         }
     }
     let active = graph::validate(&data, &lock.packages)?;
-    let verify_tree = || -> Result<()> {
-        ensure!(
-            !unmanaged(root, db)?,
-            "unmanaged or replaced node_modules: move it aside before native sync"
-        );
-        Ok(())
-    };
-    verify_tree()?;
+    let temp = super::publication::stage(root, db)?;
     eprintln!(
         "jsl: syncing {} with JSLoom ({} packages)",
         root.display(),
         active.len()
     );
-    let temp = tempfile::Builder::new()
-        .prefix(".jsloom-stage-")
-        .tempdir_in(root)?;
     let stage = temp.path();
     let mut builds = store::materialize(
         home,
@@ -167,7 +152,6 @@ pub fn sync(
         project.stamp("", NAME)? == original,
         "project changed during install; retry"
     );
-    verify_tree()?;
     if changed {
         fs::write(stage.join(MANIFEST), encode(&data)?)?;
         files.push(MANIFEST);
