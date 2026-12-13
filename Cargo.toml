@@ -3,6 +3,8 @@ name = "jsloom"
 version = "2.0.1"
 edition = "2024"
 rust-version = "1.89"
+license = "MIT"
+repository = "https://github.com/Jelias95/jsloom"
 publish = false
 description = "JSLoom: run JavaScript projects with their own Node version and package manager"
 

@@ -2,6 +2,8 @@
 
 # JSLoom
 
+[![CI](https://github.com/Jelias95/jsloom/actions/workflows/ci.yml/badge.svg)](https://github.com/Jelias95/jsloom/actions/workflows/ci.yml) · [Releases](https://github.com/Jelias95/jsloom/releases) · [MIT license](LICENSE)
+
 **Run JavaScript projects with the Node version and package manager each checkout expects.** `jsl` reads your existing pins and lockfiles, finds or installs the tools, and runs the package script. No shell hook, daemon, global Node install or new project file is required.
 
 ```sh
@@ -16,7 +18,7 @@ jsl run dev    # Prepare this checkout if needed, then run its dev script
 
 The release binary targets **Linux x86-64 and WSL2** with glibc. It is built on Ubuntu 24.04. Install `curl`, `tar`, gzip and CA certificates. On WSL, keep checkouts and caches on the Linux filesystem.
 
-First check `type -a jsl`: an unrelated linter uses the same command. The installer below writes `~/.local/bin/jsl`. Use [GitHub CLI](https://cli.github.com/) signed in to an account with repository access, **not** `npm install jsl`.
+First check `type -a jsl`: an unrelated linter uses the same command. Download the [release](https://github.com/Jelias95/jsloom/releases/latest) directly, **not** via `npm install jsl`. These commands verify the checksum and install to `~/.local/bin/jsl` without root or a GitHub account.
 
 ```sh
 (
@@ -24,7 +26,9 @@ First check `type -a jsl`: an unrelated linter uses the same command. The instal
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
   cd "$tmp"
-  gh release download v2.0.1 -R Jelias95/jsloom -p jsl-linux-x86_64 -p SHA256SUMS
+  release=https://github.com/Jelias95/jsloom/releases/download/v2.0.1
+  curl -fLO "$release/jsl-linux-x86_64"
+  curl -fLO "$release/SHA256SUMS"
   sha256sum -c SHA256SUMS
   install -Dm755 jsl-linux-x86_64 "$HOME/.local/bin/jsl"
 )
@@ -266,3 +270,7 @@ Integration tests need Git, Python 3 and a real Node distribution with npm. The 
 The [lease model](tests/model.py) explores concurrent launches, edits and collection. [Z3 checks](tests/proofs.py) cover file exchange and recovery invariants and compare the CLI with an independent peer solver on 144 graphs. These checks assume atomic filesystem operations, SQLite transactions and kernel locks. They aren't a proof of the whole implementation.
 
 Regression fixtures draw on [npm ci](https://github.com/npm/cli/blob/latest/test/lib/commands/ci.js), [pnpm lock import](https://github.com/pnpm/pnpm/blob/main/pnpm/crates/lockfile-import/src/npm/tests.rs), [removed optional dependencies](https://github.com/npm/cli/issues/10442), [platform packages](https://github.com/npm/cli/issues/10043) and [alias ambiguity](https://github.com/pnpm/pnpm/issues/18903).
+
+## License
+
+JSLoom is available under the [MIT License](LICENSE).
