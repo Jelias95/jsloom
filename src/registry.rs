@@ -52,6 +52,12 @@ impl Registry {
         let conn = Connection::open(home.join(DB_NAME))
             .with_context(|| format!("opening registry in {}", home.display()))?;
         conn.busy_timeout(Duration::from_secs(10))?;
+        // Keep the WAL across short-lived clients. SQLite still syncs commits
+        // and checkpoints automatically at its page limit.
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
         let schema = || conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0));
         if schema()? >= 3 {
             return Ok(Self { home, conn });
@@ -696,9 +702,9 @@ fn real_dir_metadata(path: &Path) -> Option<Metadata> {
 }
 
 fn has_lockfile(root: &Path) -> bool {
-    crate::project::LOCKS.iter().any(|(name, _)| {
-        fs::symlink_metadata(root.join(name)).is_ok_and(|m| m.is_file())
-    })
+    crate::project::LOCKS
+        .iter()
+        .any(|(name, _)| fs::symlink_metadata(root.join(name)).is_ok_and(|m| m.is_file()))
 }
 
 fn marked(root: &Path) -> bool {

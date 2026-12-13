@@ -236,11 +236,12 @@ fn executables(manifest: &Value, mut install: impl FnMut(&str, &Path) -> Result<
 
 fn parallel<I: Iterator + Send>(
     items: I,
+    limit: usize,
     apply: impl Fn(I::Item) -> Result<()> + Sync,
 ) -> Result<()> {
     let workers = std::thread::available_parallelism()
         .map_or(2, usize::from)
-        .min(8);
+        .min(limit);
     let queue = Mutex::new(Some(items));
     let worker = || -> Result<()> {
         loop {
@@ -343,7 +344,7 @@ pub fn materialize(
         }
     } else {
         let collector = Mutex::new(&mut builds);
-        parallel(active.iter().copied(), |path| {
+        parallel(active.iter().copied(), 8, |path| {
             let manifest = install(path)?;
             if manifest.get("scripts").is_some() {
                 collector.lock().unwrap().collect(path, &manifest)?;

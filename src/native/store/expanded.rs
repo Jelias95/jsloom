@@ -1,13 +1,13 @@
 use super::{Artifact, Options, extract, relative};
 use anyhow::{Context, Result, ensure};
-use rustix::fs::ioctl_ficlone;
+use rustix::fs::{AtFlags, Mode as Permissions, OFlags, ioctl_ficlone, linkat, mkdirat, openat};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -41,10 +41,19 @@ impl Mode {
 
 type Index = BTreeMap<PathBuf, String>;
 
-fn checksum(path: &Path) -> Result<String> {
+fn checksum(mut file: File) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
-    io::copy(&mut File::open(path)?, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize()))
+    io::copy(&mut file, &mut hash)?;
+    Ok(hash.finalize().into())
+}
+
+fn matches_digest(digest: &[u8; 32], expected: &str) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    expected.len() == 64
+        && digest
+            .iter()
+            .zip(expected.as_bytes().as_chunks::<2>().0)
+            .all(|(&b, &pair)| pair == [HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]])
 }
 
 fn unpack(cache: &Path, archive: impl FnOnce() -> Result<File>) -> Result<Index> {
@@ -91,29 +100,91 @@ fn unpack(cache: &Path, archive: impl FnOnce() -> Result<File>) -> Result<Index>
             path,
             fs::Permissions::from_mode(if executable { 0o555 } else { 0o444 }),
         )?;
-        index.insert(key, checksum(path)?);
+        index.insert(key, crate::native::hex(&checksum(File::open(path)?)?));
     }
     fs::write(temp.path().join("index.json"), serde_json::to_vec(&index)?)?;
     fs::rename(temp.path(), cache)?;
     Ok(index)
 }
 
-fn private_copy(input: &Path, target: &Path, permissions: u32) -> Result<String> {
-    let mut src = File::open(input)?;
-    let mut dst = File::options()
-        .write(true)
-        .create_new(true)
-        .mode(permissions)
-        .open(target)?;
+fn private_copy(mut src: File, mut dst: File) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
-    let mut buffer = [0; 32768];
+    let mut buffer = [0; 16384];
     loop {
         let n = src.read(&mut buffer)?;
         if n == 0 {
-            return Ok(format!("{:x}", hash.finalize()));
+            return Ok(hash.finalize().into());
         }
         hash.update(&buffer[..n]);
         dst.write_all(&buffer[..n])?;
+    }
+}
+
+struct Transfer {
+    source: File,
+    destination: File,
+    mode: Mode,
+}
+
+impl Transfer {
+    fn entry(&self, (key, expected): (&PathBuf, &String)) -> Result<()> {
+        ensure!(relative(key), "invalid cache key");
+        if expected.is_empty() {
+            let _dir = openat(
+                &self.source,
+                key,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::PATH | OFlags::CLOEXEC,
+                Permissions::empty(),
+            )?;
+            mkdirat(
+                &self.destination,
+                key,
+                Permissions::from_bits_truncate(0o777),
+            )?;
+            return Ok(());
+        }
+        let input = if self.mode == Mode::Hardlink {
+            linkat(&self.source, key, &self.destination, key, AtFlags::empty())
+                .context("hardlinks require the store and checkout on one filesystem")?;
+            &self.destination
+        } else {
+            &self.source
+        };
+        let src = File::from(openat(
+            input,
+            key,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Permissions::empty(),
+        )?);
+        let meta = src.metadata()?;
+        ensure!(
+            meta.is_file() && meta.permissions().readonly(),
+            "changed cache file"
+        );
+        let digest = if self.mode == Mode::Hardlink {
+            checksum(src)?
+        } else {
+            let permissions =
+                Permissions::from_bits_truncate(0o600 | meta.permissions().mode() & 0o155);
+            let dst = File::from(openat(
+                &self.destination,
+                key,
+                OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::RDWR,
+                permissions,
+            )?);
+            if self.mode == Mode::Clone {
+                ioctl_ficlone(&dst, src)?;
+                checksum(dst)?
+            } else {
+                private_copy(src, dst)?
+            }
+        };
+        ensure!(
+            matches_digest(&digest, expected),
+            "expanded cache integrity mismatch for {}",
+            key.display()
+        );
+        Ok(())
     }
 }
 
@@ -142,50 +213,20 @@ pub(super) fn install(
     let files = cache.join("files");
     ensure!(files.symlink_metadata()?.is_dir(), "invalid cache root");
     fs::create_dir_all(dest)?;
-    let install = |(key, expected): (&PathBuf, &String)| -> Result<()> {
-        ensure!(relative(key), "invalid cache key");
-        let input = files.join(key);
-        let target = dest.join(key);
-        let meta = input.symlink_metadata()?;
-        if expected.is_empty() {
-            ensure!(meta.is_dir(), "changed cache directory");
-            fs::create_dir(&target)?;
-            return Ok(());
-        }
-        ensure!(
-            meta.is_file() && meta.permissions().readonly(),
-            "changed cache file"
-        );
-        let permissions = 0o600 | meta.permissions().mode() & 0o155;
-        let actual = match mode {
-            Mode::Private => private_copy(&input, &target, permissions)?,
-            Mode::Hardlink => {
-                fs::hard_link(&input, &target)
-                    .context("hardlinks require the store and checkout on one filesystem")?;
-                checksum(&target)?
-            }
-            Mode::Clone => {
-                let output = File::create_new(&target)?;
-                ioctl_ficlone(&output, File::open(input.as_path())?)?;
-                output.set_permissions(fs::Permissions::from_mode(permissions))?;
-                checksum(&target)?
-            }
-            Mode::Copy => unreachable!(),
-        };
-        ensure!(
-            actual == *expected,
-            "expanded cache integrity mismatch for {}",
-            input.display()
-        );
-        Ok(())
+    let transfer = Transfer {
+        source: File::open(files)?,
+        destination: File::open(dest)?,
+        mode,
     };
-    if parallel_files && index.len() >= 256 {
+    let install = |entry| transfer.entry(entry);
+    if parallel_files && index.len() >= 128 {
         index
             .iter()
             .filter(|(_, digest)| digest.is_empty())
             .try_for_each(install)?;
         super::parallel(
             index.iter().filter(|(_, digest)| !digest.is_empty()),
+            4,
             install,
         )?;
     } else {
