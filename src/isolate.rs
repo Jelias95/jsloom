@@ -1,6 +1,5 @@
 use crate::{backend, cli::Action, discovery, project::Project};
 use anyhow::{Context, Result, ensure};
-use rustix::io::{FdFlags, fcntl_setfd};
 use std::{
     fs::{self, File},
     io::Read,
@@ -31,8 +30,8 @@ fn unpack(mut input: impl Read, dest: &Path) -> Result<()> {
             path.display()
         );
         ensure!(
-            path.components()
-                .all(|c| matches!(c, Component::Normal(n) if n != "node_modules" && n != ".git")),
+            path.components().all(|c| matches!(c, Component::Normal(n)
+                if !forbidden(n))),
             "unexpected Git path: {}",
             path.display()
         );
@@ -40,6 +39,13 @@ fn unpack(mut input: impl Read, dest: &Path) -> Result<()> {
     }
     std::io::copy(&mut input, &mut std::io::sink())?;
     Ok(())
+}
+
+/// A snapshot never contains dependency trees or nested Git metadata.
+/// Windows filesystems are case-insensitive, so match loosely.
+fn forbidden(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.eq_ignore_ascii_case("node_modules") || name.eq_ignore_ascii_case(".git")
 }
 
 fn snapshot(root: &Path, revision: &str, dest: &Path) -> Result<String> {
@@ -96,16 +102,30 @@ pub fn run(
     let project = Project::find(&start, preferred)?;
     let mut cmd = backend::isolated(home, &project, action)?;
     eprintln!("jsl: isolated {id}");
-    fcntl_setfd(usage, FdFlags::empty())?;
-    let status = cmd
-        .env("JSLOOM_COMMIT", id)
+    cmd.env("JSLOOM_COMMIT", id)
         .env("PWD", &project.package)
         .env("INIT_CWD", &project.package)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .status()?;
+        .env_remove("GIT_INDEX_FILE");
+    let status = run_child(usage, &mut cmd)?;
     session.close()?;
+    Ok(status)
+}
+
+/// The usage lease must survive into the isolated command. Unix leans on
+/// close-on-exec bits; Windows keeps the handle open while it waits.
+#[cfg(unix)]
+fn run_child(usage: &File, cmd: &mut Command) -> Result<ExitCode> {
+    use rustix::io::{FdFlags, fcntl_setfd};
+    fcntl_setfd(usage, FdFlags::empty())?;
+    let status = cmd.status()?;
+    Ok(crate::exit(status))
+}
+
+#[cfg(windows)]
+fn run_child(_usage: &File, cmd: &mut Command) -> Result<ExitCode> {
+    let status = cmd.status()?;
     Ok(crate::exit(status))
 }
 

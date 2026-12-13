@@ -23,10 +23,6 @@ struct Found {
     lts: Option<String>,
 }
 
-pub(super) fn disabled() -> bool {
-    env::var_os("JSLOOM_MANAGED_ONLY").is_some_and(|value| value.as_encoded_bytes() == b"1")
-}
-
 fn env_dir(key: &str) -> Option<PathBuf> {
     env::var_os(key)
         .map(PathBuf::from)
@@ -64,15 +60,23 @@ fn roots_from(
 }
 
 fn roots() -> Vec<(PathBuf, Layout)> {
-    roots_from(
+    let mut roots = roots_from(
         env_dir("FNM_DIR"),
         env_dir("NVM_DIR"),
         env_dir("XDG_DATA_HOME"),
         env_dir("HOME"),
-    )
+    );
+    if cfg!(target_os = "macos") {
+        if let Some(home) = env_dir("HOME") {
+            roots.push((home.join("Library/Application Support/fnm"), Layout::Fnm));
+            roots.push((home.join(".fnm"), Layout::Fnm));
+        }
+        roots.push((PathBuf::from("/opt/homebrew"), Layout::System));
+    }
+    roots
 }
 
-pub(super) fn resolve(spec: &Spec) -> Option<Node> {
+pub(super) fn resolve(_home: &Path, spec: &Spec) -> Option<Node> {
     resolve_in(&roots(), spec)
 }
 

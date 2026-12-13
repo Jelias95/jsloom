@@ -1,13 +1,17 @@
 use super::{Artifact, Options, extract, relative};
 use anyhow::{Context, Result, ensure};
-use rustix::fs::{AtFlags, Mode as Permissions, OFlags, ioctl_ficlone, linkat, mkdirat, openat};
+#[cfg(target_os = "linux")]
+use rustix::fs::ioctl_ficlone;
+#[cfg(unix)]
+use rustix::fs::{AtFlags, Mode as Permissions, OFlags, linkat, mkdirat, openat};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -16,6 +20,7 @@ use walkdir::WalkDir;
 pub(super) enum Mode {
     Copy,
     Private,
+    #[cfg(target_os = "linux")]
     Clone,
     Hardlink,
 }
@@ -25,13 +30,19 @@ impl Mode {
         if options.hardlink {
             return Ok(Self::Hardlink);
         }
-        let store = home.join("store");
-        fs::create_dir_all(&store)?;
-        let src = tempfile::tempfile_in(store)?;
-        let dest = tempfile::tempfile_in(stage)?;
-        Ok(if ioctl_ficlone(dest, src).is_ok() {
-            Self::Clone
-        } else if options.reuse {
+        #[cfg(target_os = "linux")]
+        {
+            let store = home.join("store");
+            fs::create_dir_all(&store)?;
+            let src = tempfile::tempfile_in(store)?;
+            let dest = tempfile::tempfile_in(stage)?;
+            if ioctl_ficlone(dest, src).is_ok() {
+                return Ok(Self::Clone);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (home, stage);
+        Ok(if options.reuse {
             Self::Private
         } else {
             Self::Copy
@@ -79,13 +90,7 @@ fn unpack(cache: &Path, archive: impl FnOnce() -> Result<File>) -> Result<Index>
     }
     let temp = tempfile::tempdir_in(parent)?;
     let src = temp.path().join("files");
-    let manifest = extract(archive()?, &src)?;
-    super::executables(&manifest, |_, file| {
-        let target = src.join(file);
-        ensure!(target.is_file(), "missing executable {file:?}");
-        fs::set_permissions(target, fs::Permissions::from_mode(0o755))?;
-        Ok(())
-    })?;
+    extract(archive()?, &src)?;
     let mut index = Index::new();
     for entry in WalkDir::new(&src).min_depth(1) {
         let entry = entry?;
@@ -95,11 +100,19 @@ fn unpack(cache: &Path, archive: impl FnOnce() -> Result<File>) -> Result<Index>
             index.insert(key, String::new());
             continue;
         }
+        #[cfg(unix)]
         let executable = entry.metadata()?.permissions().mode() & 0o111 != 0;
+        #[cfg(unix)]
         fs::set_permissions(
             path,
             fs::Permissions::from_mode(if executable { 0o555 } else { 0o444 }),
         )?;
+        #[cfg(windows)]
+        {
+            let mut permissions = entry.metadata()?.permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(path, permissions)?;
+        }
         index.insert(key, crate::native::hex(&checksum(File::open(path)?)?));
     }
     fs::write(temp.path().join("index.json"), serde_json::to_vec(&index)?)?;
@@ -120,12 +133,14 @@ fn private_copy(mut src: File, mut dst: File) -> Result<[u8; 32]> {
     }
 }
 
+#[cfg(unix)]
 struct Transfer {
     source: File,
     destination: File,
     mode: Mode,
 }
 
+#[cfg(unix)]
 impl Transfer {
     fn entry(&self, (key, expected): (&PathBuf, &String)) -> Result<()> {
         ensure!(relative(key), "invalid cache key");
@@ -133,7 +148,7 @@ impl Transfer {
             let _dir = openat(
                 &self.source,
                 key,
-                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::PATH | OFlags::CLOEXEC,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
                 Permissions::empty(),
             )?;
             mkdirat(
@@ -165,19 +180,59 @@ impl Transfer {
             checksum(src)?
         } else {
             let permissions =
-                Permissions::from_bits_truncate(0o600 | meta.permissions().mode() & 0o155);
+                Permissions::from_bits_truncate((0o600 | meta.permissions().mode() & 0o155) as _);
             let dst = File::from(openat(
                 &self.destination,
                 key,
                 OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::RDWR,
                 permissions,
             )?);
-            if self.mode == Mode::Clone {
-                ioctl_ficlone(&dst, src)?;
-                checksum(dst)?
-            } else {
-                private_copy(src, dst)?
+            match self.mode {
+                #[cfg(target_os = "linux")]
+                Mode::Clone => {
+                    ioctl_ficlone(&dst, src)?;
+                    checksum(dst)?
+                }
+                _ => private_copy(src, dst)?,
             }
+        };
+        ensure!(
+            matches_digest(&digest, expected),
+            "expanded cache integrity mismatch for {}",
+            key.display()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+struct Transfer<'a> {
+    source: &'a Path,
+    destination: &'a Path,
+    mode: Mode,
+}
+
+#[cfg(windows)]
+impl Transfer<'_> {
+    fn entry(&self, (key, expected): (&PathBuf, &String)) -> Result<()> {
+        ensure!(relative(key), "invalid cache key");
+        let src = self.source.join(key);
+        let dst = self.destination.join(key);
+        let meta = src.symlink_metadata()?;
+        if expected.is_empty() {
+            ensure!(crate::platform::directory(&meta), "changed cache directory");
+            fs::create_dir(dst)?;
+            return Ok(());
+        }
+        ensure!(
+            meta.is_file() && meta.permissions().readonly(),
+            "changed cache file"
+        );
+        let digest = if self.mode == Mode::Hardlink {
+            fs::hard_link(src, &dst).context("hardlinks require a single volume")?;
+            checksum(File::open(dst)?)?
+        } else {
+            private_copy(File::open(src)?, File::create_new(dst)?)?
         };
         ensure!(
             matches_digest(&digest, expected),
@@ -213,6 +268,13 @@ pub(super) fn install(
     let files = cache.join("files");
     ensure!(files.symlink_metadata()?.is_dir(), "invalid cache root");
     fs::create_dir_all(dest)?;
+    #[cfg(windows)]
+    let transfer = Transfer {
+        source: &files,
+        destination: dest,
+        mode,
+    };
+    #[cfg(unix)]
     let transfer = Transfer {
         source: File::open(files)?,
         destination: File::open(dest)?,
@@ -224,7 +286,7 @@ pub(super) fn install(
             .iter()
             .filter(|(_, digest)| digest.is_empty())
             .try_for_each(install)?;
-        super::parallel(
+        crate::parallel::for_each(
             index.iter().filter(|(_, digest)| !digest.is_empty()),
             4,
             install,

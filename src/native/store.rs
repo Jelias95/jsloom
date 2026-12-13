@@ -5,11 +5,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha512};
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
     io::{self, Read, Seek},
-    os::unix::fs::{PermissionsExt, symlink},
     path::{Component, Path, PathBuf},
     sync::Mutex,
 };
@@ -109,8 +110,16 @@ impl Artifact<'_> {
 }
 
 fn relative(path: &Path) -> bool {
-    path.components()
-        .all(|part| matches!(part,Component::Normal(name) if name!="node_modules"))
+    path.components().all(|part| match part {
+        Component::Normal(name) => {
+            #[cfg(windows)]
+            if !crate::platform::valid_component(name) {
+                return false;
+            }
+            !name.eq_ignore_ascii_case("node_modules")
+        }
+        _ => false,
+    })
 }
 
 // Some npm archives ship both ./dist/index.js and dist/index.js. Never
@@ -118,14 +127,12 @@ fn relative(path: &Path) -> bool {
 fn check_duplicate<R: Read>(
     path: &Path,
     entry: &mut tar::Entry<'_, R>,
-    executable: bool,
+    same_mode: bool,
 ) -> Result<()> {
     let mut size = entry.size();
     let meta = path.symlink_metadata()?;
     ensure!(
-        meta.is_file()
-            && meta.len() == size
-            && (meta.permissions().mode() & 0o111 != 0) == executable,
+        meta.is_file() && meta.len() == size && same_mode,
         "conflicting archive entry: {path:?}"
     );
     let mut previous = File::open(path)?;
@@ -146,6 +153,8 @@ fn extract(file: File, dir: &Path) -> Result<Value> {
     let mut archive = tar::Archive::new(GzDecoder::new(file));
     let mut remaining = 512u64 * 1024 * 1024;
     let mut prefix = None;
+    #[cfg(windows)]
+    let mut executable_paths = BTreeSet::new();
     for (i, entry) in archive.entries()?.enumerate() {
         let mut entry = entry?;
         ensure!(i < 100_000, "too many files in tarball");
@@ -183,21 +192,35 @@ fn extract(file: File, dir: &Path) -> Result<Value> {
         let mut output = match File::create_new(&target) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                check_duplicate(&target, &mut entry, executable)?;
+                #[cfg(unix)]
+                let previous = target.symlink_metadata()?.permissions().mode() & 0o111 != 0;
+                #[cfg(windows)]
+                let previous = executable_paths.contains(path);
+                check_duplicate(&target, &mut entry, previous == executable)?;
                 continue;
             }
             Err(e) => return Err(e.into()),
         };
-        io::copy(&mut entry, &mut output)?;
         if executable {
+            #[cfg(unix)]
             output.set_permissions(fs::Permissions::from_mode(0o755))?;
+            #[cfg(windows)]
+            executable_paths.insert(path.to_owned());
         }
+        io::copy(&mut entry, &mut output)?;
     }
     ensure!(
         !dir.join("binding.gyp").exists(),
         "native build requires compatibility mode"
     );
     let manifest: Value = serde_json::from_slice(&fs::read(dir.join("package.json"))?)?;
+    #[cfg(unix)]
+    executables(&manifest, |_, file| {
+        let target = dir.join(file);
+        ensure!(target.is_file(), "missing executable {file:?}");
+        fs::set_permissions(target, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    })?;
     Ok(manifest)
 }
 
@@ -234,33 +257,6 @@ fn executables(manifest: &Value, mut install: impl FnMut(&str, &Path) -> Result<
     Ok(())
 }
 
-fn parallel<I: Iterator + Send>(
-    items: I,
-    limit: usize,
-    apply: impl Fn(I::Item) -> Result<()> + Sync,
-) -> Result<()> {
-    let workers = std::thread::available_parallelism()
-        .map_or(2, usize::from)
-        .min(limit);
-    let queue = Mutex::new(Some(items));
-    let worker = || -> Result<()> {
-        loop {
-            let Some(item) = queue.lock().unwrap().as_mut().and_then(Iterator::next) else {
-                return Ok(());
-            };
-            apply(item).inspect_err(|_| *queue.lock().unwrap() = None)?;
-        }
-    };
-    std::thread::scope(|scope| {
-        let jobs: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
-        worker()?;
-        for job in jobs {
-            job.join().expect("install worker panicked")?;
-        }
-        Ok(())
-    })
-}
-
 #[derive(Default)]
 pub(super) struct Options {
     pub offline: bool,
@@ -276,7 +272,6 @@ pub fn materialize(
     stage: &Path,
     options: Options,
 ) -> Result<Plan> {
-    fs::create_dir(stage.join("node_modules"))?;
     if active.is_empty() {
         return Ok(Plan::default());
     }
@@ -294,6 +289,9 @@ pub fn materialize(
             let target = local::target(root, &spec)?;
             let dir = stage.join(path);
             fs::create_dir_all(dir.parent().context("missing link parent")?)?;
+            #[cfg(windows)]
+            junction::create(&target, &dir)?;
+            #[cfg(unix)]
             symlink(&target, &dir)?;
             let bytes = super::read(&target, super::MANIFEST)?;
             ensure!(
@@ -301,7 +299,7 @@ pub fn materialize(
                 "linked package changed: {name}"
             );
             let data: Value = serde_json::from_slice(&bytes)?;
-            collect_bins(&bins, stage, path, name, &data, false)?;
+            collect_bins(&bins, stage, path, name, &data)?;
             return Ok(Value::Null);
         }
         let real = record["name"].as_str().unwrap_or(name);
@@ -327,14 +325,7 @@ pub fn materialize(
                 "tarball dependency mismatch: {dep}@{range}"
             );
         }
-        collect_bins(
-            &bins,
-            stage,
-            path,
-            name,
-            &manifest,
-            mode == expanded::Mode::Copy,
-        )?;
+        collect_bins(&bins, stage, path, name, &manifest)?;
         Ok(manifest)
     };
     let mut builds = Plan::default();
@@ -344,7 +335,7 @@ pub fn materialize(
         }
     } else {
         let collector = Mutex::new(&mut builds);
-        parallel(active.iter().copied(), 8, |path| {
+        crate::parallel::for_each(active.iter().copied(), 8, |path| {
             let manifest = install(path)?;
             if manifest.get("scripts").is_some() {
                 collector.lock().unwrap().collect(path, &manifest)?;
@@ -368,7 +359,6 @@ fn collect_bins(
     path: &str,
     name: &str,
     manifest: &Value,
-    writable: bool,
 ) -> Result<()> {
     if manifest.get("bin").is_none() {
         return Ok(());
@@ -377,9 +367,6 @@ fn collect_bins(
     executables(manifest, |alias, file| {
         let target = parent.join(name).join(file);
         ensure!(target.is_file(), "missing binary {target:?}");
-        if writable {
-            fs::set_permissions(target, fs::Permissions::from_mode(0o755))?;
-        }
         bins.lock().unwrap().push(Bin {
             link: parent.join(".bin").join(alias),
             source: Path::new("..").join(name).join(file),
@@ -409,7 +396,29 @@ fn link_bins(stage: &Path, packages: &Packages, mut bins: Vec<Bin>) -> Result<()
             ensure!(owners.next().is_none(), "{}", conflict());
         }
         fs::create_dir_all(bin.link.parent().unwrap())?;
+        #[cfg(windows)]
+        write_bin(bin)?;
+        #[cfg(unix)]
         symlink(&bin.source, &bin.link)?;
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_bin(bin: &Bin) -> Result<()> {
+    use std::io::Write;
+    let path = bin.source.to_str().context("non-Unicode executable path")?;
+    ensure!(
+        !path.contains(['"', '\r', '\n', '%']),
+        "invalid executable path"
+    );
+    let mut name = bin.link.as_os_str().to_owned();
+    name.push(".cmd");
+    let mut output = File::create_new(name)?;
+    let runtime = if path.ends_with(".exe") { "" } else { "node " };
+    writeln!(
+        output,
+        "@echo off\r\nsetlocal DisableDelayedExpansion\r\n{runtime}\"%~dp0{path}\" %*\r"
+    )?;
     Ok(())
 }

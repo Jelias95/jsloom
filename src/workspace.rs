@@ -52,6 +52,7 @@ impl Members {
         }
         for pattern in &patterns {
             if pattern.starts_with('/')
+                || (cfg!(windows) && pattern.contains(':'))
                 || pattern.split('/').count() > 64
                 || pattern.split('/').any(|part| {
                     part == ".."

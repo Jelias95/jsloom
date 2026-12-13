@@ -5,7 +5,6 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
 };
@@ -15,7 +14,31 @@ pub fn check(status: ExitStatus, action: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn executable(bin: &Path, program: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let exe = bin.join(format!("{program}.exe"));
+        if exe.is_file() {
+            return exe;
+        }
+        let script = bin.join(format!("{program}.cmd"));
+        if script.is_file() {
+            return script;
+        }
+    }
+    bin.join(program)
+}
+
 pub fn command(home: &Path, node: &Node, bin: &Path, program: &str) -> Result<Command> {
+    #[cfg(windows)]
+    let mut cmd = if bin == node.bin && matches!(program, "npm" | "npx") {
+        let mut cmd = Command::new(bin.join("node.exe"));
+        cmd.arg(bin.join(format!("node_modules/npm/bin/{program}-cli.js")));
+        cmd
+    } else {
+        Command::new(executable(bin, program))
+    };
+    #[cfg(unix)]
     let mut cmd = Command::new(bin.join(program));
     let path = env::var_os("PATH").unwrap_or_default();
     let path = env::join_paths(
@@ -77,8 +100,32 @@ fn provision(
         "npm" | "pnpm" => name.to_owned(),
         "yarn" if version.split('.').next() == Some("1") => "yarn".into(),
         "yarn" => "@yarnpkg/cli-dist".into(),
-        "bun" => format!("@oven/bun-linux-{arch}"),
-        "deno" => format!("@deno/linux-{arch}-glibc"),
+        "bun" => {
+            let os = if cfg!(windows) {
+                "windows"
+            } else {
+                crate::platform::NPM_OS
+            };
+            let cpu = if arch == "arm64" { "aarch64" } else { arch };
+            let suffix = if crate::platform::musl_host() {
+                "-musl"
+            } else {
+                ""
+            };
+            format!("@oven/bun-{os}-{cpu}{suffix}")
+        }
+        "deno" => {
+            ensure!(
+                !crate::platform::musl_host(),
+                "Deno Linux releases require glibc"
+            );
+            let suffix = if cfg!(target_os = "linux") {
+                "-glibc"
+            } else {
+                ""
+            };
+            format!("@deno/{}-{arch}{suffix}", crate::platform::NPM_OS)
+        }
         _ => bail!("unsupported tool: {name}"),
     };
     let managers = home.join(if matches!(name, "bun" | "deno") {
@@ -89,7 +136,7 @@ fn provision(
     let key = format!("{name}-{version}-{:x}", Sha256::digest(pin));
     let dir = managers.join(&key);
     let bin = dir.join("node_modules/.bin");
-    if bin.join(name).is_file() {
+    if executable(&bin, name).is_file() {
         return Ok(bin);
     }
     ensure!(allow_install, "{name}@{pin} not installed; run jsl sync");
@@ -100,7 +147,7 @@ fn provision(
         .write(true)
         .open(managers.join(format!(".{key}.lock")))?;
     lock.lock()?;
-    if bin.join(name).is_file() {
+    if executable(&bin, name).is_file() {
         return Ok(bin);
     }
     let staging = tempfile::tempdir_in(&managers)?;
@@ -143,9 +190,20 @@ fn provision(
     if matches!(name, "bun" | "deno") {
         fs::create_dir_all(&bins)?;
         let executable = if name == "bun" { "bin/bun" } else { "deno" };
-        symlink(format!("../{package}/{executable}"), bins.join(name))?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(format!("../{package}/{executable}"), bins.join(name))?;
+        #[cfg(windows)]
+        fs::hard_link(
+            tmp.join("node_modules")
+                .join(&package)
+                .join(format!("{executable}.exe")),
+            bins.join(format!("{name}.exe")),
+        )?;
     }
-    ensure!(bins.join(name).is_file(), "{source} did not provide {name}");
+    ensure!(
+        executable(&bins, name).is_file(),
+        "{source} did not provide {name}"
+    );
     let metadata: serde_json::Value = serde_json::from_slice(&fs::read(
         tmp.join("node_modules").join(package).join("package.json"),
     )?)?;
@@ -166,8 +224,17 @@ pub struct Manager {
 }
 
 fn bun_version(home: &Path, path: &Path) -> Option<String> {
-    use std::{io::Write, os::unix::fs::MetadataExt};
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     let meta = path.metadata().ok()?;
+    #[cfg(windows)]
+    let key = {
+        use std::os::windows::fs::MetadataExt;
+        let (volume, id) = crate::registry::identity(path, &meta)?;
+        format!("{volume}:{id}:{}:{}", meta.last_write_time(), meta.len())
+    };
+    #[cfg(unix)]
     let key = format!(
         "{}:{}:{}:{}",
         meta.dev(),
@@ -183,7 +250,7 @@ fn bun_version(home: &Path, path: &Path) -> Option<String> {
         return Some(version.into());
     }
     let result = Command::new(path)
-        .current_dir("/")
+        .current_dir(home)
         .arg("--version")
         .output()
         .ok()?;
@@ -211,14 +278,15 @@ impl Manager {
         {
             return None;
         }
+        let user = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let bin = env::var_os("BUN_INSTALL")
             .map(PathBuf::from)
-            .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".bun")))?
+            .or_else(|| env::var_os(user).map(|path| PathBuf::from(path).join(".bun")))?
             .join("bin");
-        let executable = bin.join("bun");
+        let executable = executable(&bin, "bun");
         if !bin.is_absolute()
             || !executable.is_file()
-            || executable.canonicalize().ok()? == env::current_exe().ok()?
+            || crate::platform::canonicalize(&executable).ok()? == env::current_exe().ok()?
         {
             return None;
         }
@@ -250,15 +318,28 @@ impl Manager {
         // pnpm 12's npm wrapper is a shebang-less script until its lifecycle
         // hooks run. Bootstrap disables hooks; use the shipped executable.
         let native = || {
-            bin.join(match env::consts::ARCH {
-                "x86_64" => "../@pnpm/exe.linux-x64",
-                _ => "../@pnpm/exe.linux-arm64",
-            })
+            let arch = if cfg!(target_arch = "x86_64") {
+                "x64"
+            } else {
+                "arm64"
+            };
+            let suffix = if crate::platform::musl_host() {
+                "-musl"
+            } else {
+                ""
+            };
+            bin.join(format!(
+                "../@pnpm/exe.{}-{arch}{suffix}",
+                crate::platform::NPM_OS
+            ))
         };
         let version = if spec == "npm" {
-            let metadata: serde_json::Value = serde_json::from_slice(&fs::read(
-                bin.join("../lib/node_modules/npm/package.json"),
-            )?)?;
+            let metadata: serde_json::Value =
+                serde_json::from_slice(&fs::read(bin.join(if cfg!(windows) {
+                    "node_modules/npm/package.json"
+                } else {
+                    "../lib/node_modules/npm/package.json"
+                }))?)?;
             metadata["version"]
                 .as_str()
                 .context("missing bundled npm version")?
@@ -266,8 +347,13 @@ impl Manager {
         } else {
             fs::read_to_string(bin.join(".jsloom-version"))?
         };
-        let bin = if name == "pnpm" && native().join("pnpm").is_file() {
-            native()
+        let bin = if name == "pnpm" {
+            let dir = native();
+            if executable(&dir, "pnpm").is_file() {
+                dir
+            } else {
+                bin
+            }
         } else {
             bin
         };
@@ -376,7 +462,7 @@ impl Manager {
         ensure!(
             !name.is_empty()
                 && !name.starts_with('-')
-                && !name.contains('/')
+                && !name.contains(['/', '\\', ':'])
                 && name != "."
                 && name != "..",
             "expected a local binary name"
@@ -398,7 +484,7 @@ impl Manager {
         }
         let target = bins
             .iter()
-            .find(|bin| bin.join(name).is_file())
+            .find(|bin| executable(bin, name).is_file())
             .with_context(|| format!("no installed binary {name:?} in this project"))?;
         let mut cmd = command(
             home,
@@ -411,7 +497,13 @@ impl Manager {
         )?;
         let existing = cmd
             .get_envs()
-            .find_map(|(key, val)| if key == "PATH" { val } else { None })
+            .find_map(|(key, val)| {
+                if key.eq_ignore_ascii_case("PATH") {
+                    val
+                } else {
+                    None
+                }
+            })
             .context("missing execution PATH")?;
         let path = env::join_paths(bins.into_iter().chain(env::split_paths(existing)))?;
         cmd.current_dir(&project.package)

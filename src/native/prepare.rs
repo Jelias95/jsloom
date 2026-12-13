@@ -98,6 +98,7 @@ impl Preparation<'_> {
         let data = self.inputs()?;
         let lock = self.lock(&data)?;
         let active = graph::validate(&data, &lock.packages)?;
+        std::fs::create_dir(self.project.root.join("node_modules"))?;
         self.install(&lock, &active, &self.project.root)
     }
 
@@ -106,7 +107,12 @@ impl Preparation<'_> {
         let stamp = || self.project.stamp(self.runtime, self.manager);
         let original = stamp()?;
         let data = self.inputs()?;
-        let target = format!("{}-{}", env::consts::OS, env::consts::ARCH);
+        let target = format!(
+            "{}-{}-{}",
+            crate::platform::NPM_OS,
+            env::consts::ARCH,
+            crate::platform::libc()
+        );
         let saved = db
             .prepared(root)?
             .and_then(|raw| serde_json::from_str::<Receipt>(&raw).ok());
@@ -133,8 +139,7 @@ impl Preparation<'_> {
             &mut hash,
             &(
                 1,
-                env::consts::ARCH,
-                env::consts::OS,
+                &target,
                 self.runtime,
                 self.manager,
                 self.hardlink,
@@ -173,10 +178,13 @@ impl Preparation<'_> {
             record()?;
             return receipt.report(root, "current", machine);
         }
-        let temp = publication::stage(root, db)?;
-        self.install(&lock, &active, temp.path())?;
-        check()?;
-        publication::publish(root, temp, &["node_modules"], db, || Ok(()), record)?;
+        publication::prepare_modules(
+            root,
+            db,
+            |stage| self.install(&lock, &active, stage),
+            check,
+            record,
+        )?;
         receipt.report(root, "prepared", machine)
     }
 }

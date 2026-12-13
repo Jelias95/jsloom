@@ -162,7 +162,22 @@ impl Build {
         let search = env::join_paths(bins.into_iter().chain(env::split_paths(&inherited)))?;
         for (event, script) in &self.scripts {
             eprintln!("jsl: {} {event}", self.selector);
-            let status = manager::command(home, node, &node.bin, "/bin/sh")?
+            #[cfg(unix)]
+            let mut cmd = {
+                let mut cmd = manager::command(home, node, &node.bin, "/bin/sh")?;
+                cmd.args(["-c", script]);
+                cmd
+            };
+            #[cfg(windows)]
+            let mut cmd = {
+                use std::os::windows::process::CommandExt;
+                let shell = env::var("ComSpec").context("missing ComSpec")?;
+                let mut cmd = manager::command(home, node, &node.bin, &shell)?;
+                cmd.args(["/d", "/s", "/c"])
+                    .raw_arg(format!("\"{script}\""));
+                cmd
+            };
+            let status = cmd
                 .current_dir(&cwd)
                 .env("PATH", &search)
                 .env("JSLOOM_INSTALL_ROOT", root)
@@ -182,7 +197,6 @@ impl Build {
                 )
                 .env("npm_lifecycle_event", event)
                 .env("npm_lifecycle_script", script)
-                .args(["-c", script])
                 .status()?;
             ensure!(
                 status.success(),

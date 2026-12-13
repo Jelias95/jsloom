@@ -4,13 +4,17 @@ use crate::{
     project::{self, Project},
 };
 use anyhow::{Context, Result, ensure};
-use std::{env, fs, os::unix::fs::symlink, path::Path, process::Command};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::{env, fs, path::Path, process::Command};
 
 const NAMES: &[&str] = &["node", "npm", "npx", "pnpm", "yarn", "bun"];
 
 pub fn invoked_as() -> Option<&'static str> {
     let arg = env::args_os().next()?;
     let file = Path::new(&arg).file_name()?;
+    #[cfg(windows)]
+    let file = Path::new(file).file_stem()?;
     NAMES.iter().copied().find(|name| file == *name)
 }
 
@@ -23,6 +27,17 @@ pub fn env_script(home: &Path, off: bool) -> Result<()> {
             "invalid shim directory"
         );
         let exe = env::current_exe()?;
+        #[cfg(windows)]
+        for name in NAMES {
+            let temp = tempfile::tempdir_in(&shims)?;
+            let file = format!("{name}.exe");
+            let new = temp.path().join(&file);
+            if fs::hard_link(&exe, &new).is_err() {
+                fs::copy(&exe, &new)?;
+            }
+            fs::rename(new, shims.join(file))?;
+        }
+        #[cfg(unix)]
         for name in NAMES {
             let link = shims.join(name);
             if fs::read_link(&link).as_ref().ok() == Some(&exe) {
@@ -41,6 +56,14 @@ pub fn env_script(home: &Path, off: bool) -> Result<()> {
     let original = env::var_os("PATH").context("missing PATH")?;
     let rest = env::split_paths(&original).filter(|p| p != &shims);
     let path = env::join_paths((!off).then_some(&shims).into_iter().cloned().chain(rest))?;
+    #[cfg(windows)]
+    println!(
+        "$env:Path = '{}'",
+        path.to_str()
+            .context("PATH must be Unicode")?
+            .replace('\'', "''")
+    );
+    #[cfg(unix)]
     println!(
         "export PATH='{}'",
         path.to_str()

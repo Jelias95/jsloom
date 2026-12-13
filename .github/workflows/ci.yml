@@ -104,10 +104,88 @@ jobs:
           echo "BUN_INSTALL=$RUNNER_TEMP/managers/node_modules/@oven/bun-linux-x64" >> "$GITHUB_ENV"
       - run: python3 -B tests/managers.py ${{ matrix.manager }}
 
+  mutations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://github.com/sourcefrog/cargo-mutants/releases/download/v27.1.0/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz -o mutants.tar.gz
+          echo 'dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e  mutants.tar.gz' | sha256sum -c -
+          tar xzf mutants.tar.gz cargo-mutants
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - run: bash tests/mutations.sh
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mutation-results
+          path: mutants.out/
+          retention-days: 7
+
+  desktop:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            asset: jsl-linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: jsl-linux-aarch64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: jsl-macos-x86_64
+          - runner: macos-26
+            target: aarch64-apple-darwin
+            asset: jsl-macos-aarch64
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            asset: jsl-windows-x86_64.exe
+    env:
+      TARGET: ${{ matrix.target }}
+      ASSET: ${{ matrix.asset }}
+    steps:
+      - *checkout
+      - run: |
+          rustup toolchain install stable --profile minimal --component clippy --target "$TARGET"
+          rustup default stable
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
+      - if: runner.os != 'Linux'
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - run: |
+          cargo build --locked --release --target "$TARGET"
+          cp "target/$TARGET/release/jsl${{ runner.os == 'Windows' && '.exe' || '' }}" "$ASSET"
+          python tests/desktop.py "$ASSET"
+      - if: runner.os == 'Linux'
+        run: |
+          file "$ASSET" | grep static
+          docker run --rm -v "$PWD/$ASSET:/usr/local/bin/jsl:ro" \
+            -v "$PWD/tests/desktop.py:/test.py:ro" node:24-alpine \
+            sh -ec 'apk add --no-cache curl python3 && python3 /test.py /usr/local/bin/jsl --system-node'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 7
+
   required:
     name: JSLoom checks
     if: always()
-    needs: [lint, unit, build, integration, migration]
+    needs: [lint, unit, build, integration, migration, mutations, desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

@@ -8,7 +8,12 @@ const PEERS: &str = "peerDependencies";
 
 pub fn valid_name(name: &str) -> bool {
     fn part(text: &str) -> bool {
-        !text.is_empty()
+        #[cfg(windows)]
+        let portable = crate::platform::valid_component(text.as_ref());
+        #[cfg(unix)]
+        let portable = true;
+        portable
+            && !text.is_empty()
             && !text.starts_with(['.', '-'])
             && text != "node_modules"
             && text
@@ -164,16 +169,10 @@ fn supported(record: &Value) -> Result<bool> {
         other => other,
     };
     for (key, target) in [
-        ("os", std::env::consts::OS),
+        ("os", crate::platform::NPM_OS),
         ("cpu", arch),
-        (
-            "libc",
-            if cfg!(target_env = "musl") {
-                "musl"
-            } else {
-                "glibc"
-            },
-        ),
+        #[cfg(target_os = "linux")]
+        ("libc", crate::platform::libc()),
     ] {
         let Some(field) = record.get(key) else {
             continue;

@@ -26,7 +26,7 @@ pub enum Action {
     },
     /// Browse local projects (the default in a terminal).
     Dashboard,
-    /// Print an optional POSIX shell activation: eval "$(jsl env)".
+    /// Print activation for POSIX shells or PowerShell on Windows.
     Env {
         #[arg(long)]
         off: bool,

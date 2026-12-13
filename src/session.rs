@@ -1,10 +1,9 @@
 use anyhow::{Context, Result, ensure};
-use rustix::io::{FdFlags, fcntl_setfd};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     env,
     fs::{self, File},
-    os::unix::process::CommandExt,
     path::Path,
     process::{Command, ExitCode},
 };
@@ -37,16 +36,14 @@ pub fn lease(home: &Path, collecting: bool) -> Result<File> {
 pub struct ProjectGuard {
     gate: File,
     active: File,
+    exclusive: Cell<bool>,
 }
 
 impl ProjectGuard {
     pub fn acquire(home: &Path, root: &Path, wait: bool) -> Result<Self> {
         let dir = home.join("locks");
         fs::create_dir_all(&dir)?;
-        let key = dir.join(format!(
-            "{:x}",
-            Sha256::digest(root.as_os_str().as_encoded_bytes())
-        ));
+        let key = dir.join(root_key(root));
         let gate = open(&key.with_extension("prepare"))?;
         if wait && env::var_os("JSLOOM_INSTALL_ROOT").is_none() {
             gate.lock()?;
@@ -55,26 +52,52 @@ impl ProjectGuard {
                 .with_context(|| format!("project busy: {}", root.display()))?;
         }
         let active = open(&key)?;
-        Ok(Self { gate, active })
+        Ok(Self {
+            gate,
+            active,
+            exclusive: Cell::new(false),
+        })
     }
 
     pub fn exclusive(&self, root: &Path) -> Result<()> {
+        if self.exclusive.get() {
+            return Ok(());
+        }
         self.active.try_lock().with_context(|| {
             format!(
                 "project busy: {}; wait for active scripts or use another worktree",
                 root.display()
             )
         })?;
+        self.exclusive.set(true);
         Ok(())
     }
 
     pub fn running(self) -> Result<File> {
+        #[cfg(windows)]
+        if self.exclusive.get() {
+            self.active.unlock()?;
+        }
         self.active
             .try_lock_shared()
             .context("installation changed during preparation")?;
         drop(self.gate);
         Ok(self.active)
     }
+}
+
+/// Identity of a checkout for project locks. Windows paths are
+/// case-insensitive, so fold them before hashing.
+fn root_key(root: &Path) -> String {
+    #[cfg(windows)]
+    let bytes = root
+        .as_os_str()
+        .to_string_lossy()
+        .to_lowercase()
+        .into_bytes();
+    #[cfg(unix)]
+    let bytes = root.as_os_str().as_encoded_bytes();
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 pub fn exclusive(home: &Path, root: &Path) -> Result<ProjectGuard> {
@@ -85,8 +108,24 @@ pub fn exclusive(home: &Path, root: &Path) -> Result<ProjectGuard> {
 
 pub fn handoff(mut command: Command, leases: &[&File]) -> Result<ExitCode> {
     ensure!(!leases.is_empty(), "missing execution lease");
+    handoff_inner(&mut command, leases)
+}
+
+/// Unix replaces this process, so the leases have to survive `exec`.
+#[cfg(unix)]
+fn handoff_inner(command: &mut Command, leases: &[&File]) -> Result<ExitCode> {
+    use rustix::io::{FdFlags, fcntl_setfd};
+    use std::os::unix::process::CommandExt;
     for file in leases {
         fcntl_setfd(file, FdFlags::empty())?;
     }
     Err(command.exec()).with_context(|| format!("launching {:?}", command.get_program()))
+}
+
+#[cfg(windows)]
+fn handoff_inner(command: &mut Command, _leases: &[&File]) -> Result<ExitCode> {
+    let status = command
+        .status()
+        .with_context(|| format!("launching {:?}", command.get_program()))?;
+    Ok(crate::exit(status))
 }
