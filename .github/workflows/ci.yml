@@ -25,6 +25,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo fmt --check
+      - run: shellcheck install.sh
       - run: |
           python3 -m venv "$RUNNER_TEMP/lint"
           source "$RUNNER_TEMP/lint/bin/activate"
@@ -150,6 +151,26 @@ jobs:
       ASSET: ${{ matrix.asset }}
     steps:
       - *checkout
+      - name: Install and replace the published Unix executable
+        if: runner.os != 'Windows'
+        run: |
+          export JSLOOM_INSTALL_DIR="$RUNNER_TEMP/installed tools"
+          previous=2.3.0
+          if [[ "$ASSET" == jsl-linux-x86_64 ]]; then previous=2.2.0; fi
+          JSLOOM_VERSION="$previous" sh < install.sh
+          test "$("$JSLOOM_INSTALL_DIR/jsl" --version)" = "jsl $previous"
+          JSLOOM_VERSION=2.3.0 sh < install.sh
+          test "$("$JSLOOM_INSTALL_DIR/jsl" --version)" = "jsl 2.3.0"
+      - name: Install and replace the published Windows executable
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:JSLOOM_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'installed tools'
+          $env:JSLOOM_VERSION = '2.3.0'
+          1..2 | ForEach-Object {
+            Get-Content -Raw install.ps1 | Invoke-Expression
+            if ((jsl --version) -ne 'jsl 2.3.0') { throw 'Unexpected installed version' }
+          }
       - run: |
           rustup toolchain install stable --profile minimal --component clippy --target "$TARGET"
           rustup default stable
