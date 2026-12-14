@@ -55,28 +55,33 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+fn registry_client() -> Command {
+    let mut command = Command::new("curl");
+    command.args([
+        "-q",
+        "--proto",
+        "=https",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--globoff",
+        "--max-time",
+        "120",
+        "--max-filesize",
+        "134217728",
+        "--header",
+        "Accept: application/vnd.npm.install-v1+json",
+    ]);
+    command
+}
+
 fn fetch(url: &str, dest: &Path) -> Result<()> {
     ensure!(
         url.starts_with("https://registry.npmjs.org/"),
         "unsupported registry"
     );
-    let status = Command::new("curl")
-        .args([
-            "-q",
-            "--proto",
-            "=https",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--globoff",
-            "--max-time",
-            "120",
-            "--max-filesize",
-            "134217728",
-            "--header",
-            "Accept: application/vnd.npm.install-v1+json",
-            "--output",
-        ])
+    let status = registry_client()
+        .arg("--output")
         .arg(dest)
         .arg(url)
         .status()?;

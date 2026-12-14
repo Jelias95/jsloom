@@ -1,5 +1,6 @@
+mod download;
 mod expanded;
-use super::{Packages, fetch, graph, hooks::Plan, local};
+use super::{Packages, graph, hooks::Plan, local};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
@@ -74,38 +75,10 @@ impl Artifact<'_> {
         Ok(file)
     }
 
-    fn open(&self, home: &Path, offline: bool) -> Result<File> {
-        let store = home.join("store").join(self.algorithm);
-        let key = crate::native::hex(&self.digest);
-        let path = store.join(format!("{key}.tgz"));
-        if path.try_exists()? {
-            return self.verified(File::open(path)?);
-        }
-        let cached = home
-            .join("cache/npm/_cacache/content-v2")
+    fn expanded(&self, home: &Path) -> PathBuf {
+        home.join("store/expanded")
             .join(self.algorithm)
-            .join(&key[..2])
-            .join(&key[2..4])
-            .join(&key[4..]);
-        if cached.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            return self.verified(File::open(cached)?);
-        }
-        ensure!(!offline, "not cached for offline sync: {}", self.url);
-        fs::create_dir_all(&store)?;
-        let lock = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(store.join(format!("{key}.lock")))?;
-        lock.lock()?;
-        if path.try_exists()? {
-            return self.verified(File::open(path)?);
-        }
-        let temp = tempfile::NamedTempFile::new_in(&store)?;
-        fetch(self.url, temp.path())?;
-        let file = self.verified(temp.reopen()?)?;
-        temp.persist_noclobber(path)?;
-        Ok(file)
+            .join(crate::native::hex(&self.digest))
     }
 }
 
@@ -277,6 +250,7 @@ pub fn materialize(
     }
     let mode = expanded::Mode::select(home, stage, &options)?;
     let parallel_packages = active.len() >= 8;
+    let store = download::Store::new(home, packages, active, options);
     let bins = Mutex::new(Vec::new());
     let install = |path: &str| -> Result<Value> {
         let record = &packages[path];
@@ -306,10 +280,9 @@ pub fn materialize(
         let artifact = source(real, record)?;
         let manifest = expanded::install(
             &artifact,
-            home,
+            &store,
             &stage.join(path),
             mode,
-            &options,
             !parallel_packages,
         )
         .with_context(|| format!("extracting {path}"))?;
