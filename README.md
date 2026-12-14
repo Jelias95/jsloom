@@ -243,7 +243,9 @@ Export writes a lockfile, not the manifest or dependencies. It never overwrites 
 
 By default, data lives in `$XDG_DATA_HOME/jsloom` or `~/.local/share/jsloom` on Unix and `%LOCALAPPDATA%\jsloom` on Windows. Override it with an absolute `JSLOOM_HOME`. Runtimes, managers, caches, registry and leases are shared by commands using that home. Each checkout has its own installed tree.
 
-Native installs verify SHA-512 or SHA-256 content from the native store or JSLoom's npm cache. Larger graphs use up to eight staging workers. Files are cloned copy-on-write where supported, otherwise extracted as isolated writable copies.
+Native installs and `prepare` look for tarballs in JSLoom's store, its npm cache, then your existing npm cache (`~/.npm` on Unix or `%LOCALAPPDATA%\npm-cache` on Windows). Set an absolute `npm_config_cache` to choose a different npm cache. JSLoom reads it without modifying it, checks each tarball against the lock's SHA-512 or SHA-256 digest, and never collects it. `JSLOOM_MANAGED_ONLY=1` disables this external lookup as well as runtime borrowing. A digest mismatch stops installation.
+
+Missing tarballs download in bounded batches using `curl` 7.66+ and share connections where supported. `--offline` never starts an archive download. Up to eight staging workers create private files using copy-on-write where supported. These optimizations don't replace a package manager's own installer when `sync` runs in compatibility mode.
 
 The SQLite registry keeps its write-ahead log between commands so every short-lived client doesn't need to checkpoint it. Don't delete `registry.db-wal` or copy only `registry.db` for a backup. Use SQLite's `.backup` command for a consistent registry snapshot.
 
@@ -310,6 +312,8 @@ Integration tests need Git, Python 3 and a real Node distribution with npm. The 
 For the same targeted mutation check as CI, install [cargo-mutants](https://github.com/sourcefrog/cargo-mutants) 27.1.0 and run `bash tests/mutations.sh` on Linux. It changes one decision at a time in dependency lookup, platform selection, name validation and Bun lock import, then runs the Rust tests. Inspect surviving changes in `mutants.out/` and add a behavioral assertion or simplify redundant code. The gate covers these decisions, not every branch in the CLI.
 
 `bench/launch.py` reports warm launch median and p95. For installation comparisons, run `python3 -B bench/prepare.py /path/to/bun-project --binary "$JSLOOM_BIN" --runs 11` with Bun and GNU time installed. It copies only `package.json` and `bun.lock` into temporary directories, warms isolated caches, then reports median fresh and already-prepared times and peak RSS from separate fresh runs. Use a standalone supported graph. Both benchmarks accept `--baseline /path/to/older/jsl` for interleaved comparisons.
+
+For first-install timings, run `python3 -B bench/first.py /path/to/npm-project --binary "$JSLOOM_BIN" --baseline /path/to/older/jsl`. Use a supported standalone `package-lock.json` and an installed Node with npm. It runs `npm ci --ignore-scripts` in a temporary copy, then compares native `sync --locked` and adaptive `prepare` with an empty or populated npm cache. Each sample gets a new checkout and JSLoom home; results are median milliseconds including network time.
 
 **Code map:** [commands](src/cli.rs) · [selection and freshness](src/project.rs) · [execution](src/backend.rs) · [compatibility](src/manager.rs) · [native installer](src/native/install.rs) · [hook policy](src/native/hooks.rs) · [publication and recovery](src/native/publication.rs) · [registry](src/registry.rs)
 
