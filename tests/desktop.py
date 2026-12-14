@@ -33,7 +33,7 @@ def cycle(binary, base, system):
             {
                 "name": "desktop-cycle",
                 "version": "1.0.0",
-                "dependencies": {"semver": "7.7.2"},
+                "dependencies": {"semver": "7.7.2", "is-odd": "3.0.1"},
                 "scripts": {"check": "node check.cjs"},
             }
         )
@@ -41,6 +41,7 @@ def cycle(binary, base, system):
     (app / "check.cjs").write_text(
         "const assert = require('node:assert/strict');\n"
         "assert.equal(require('semver').inc('1.2.3', 'minor'), '1.3.0');\n"
+        "assert.equal(require('is-odd')(3), true);\n"
         "assert.deepEqual(process.argv.slice(2), ['two words']);\n"
         "console.log('checked');\n"
     )
@@ -53,6 +54,7 @@ def cycle(binary, base, system):
     source = app / "package-lock.json"
     original = (manifest.read_bytes(), source.read_bytes())
     assert "checked" in jsl("run", "--no-sync", "check", "two words").splitlines()
+    (base / "tool home/cache/npm").rename(base / "original npm cache")
     assert json.loads(jsl("migrate", "--verify", "--json"))["verified"]
     modules = app / "node_modules"
     modules.rename(base / "original modules")

@@ -23,6 +23,7 @@ class NativeTests(ProjectCase):
         self.modules = self.app / "node_modules"
         self.env["HTTPS_PROXY"] = "http://127.0.0.1:1"
         self.env["NO_PROXY"] = ""
+        self.env["npm_config_cache"] = str(self.base / "external npm")
 
     def fixture(self, *, extra=None, link=False, scripts=None, pax=None):
         metadata = {
@@ -371,6 +372,33 @@ class NativeTests(ProjectCase):
         self.jsl("sync", "--allow-build", "root", code=1)
         self.assertEqual(self.modules.stat().st_ino, old)
         self.jsl("doctor")
+
+    def test_external_npm_cache_is_verified_read_only_and_optional(self):
+        archive = self.fixture()
+        key = archive.stem
+        entry = (
+            self.base
+            / "external npm/_cacache/content-v2/sha512"
+            / key[:2]
+            / key[2:4]
+            / key[4:]
+        )
+        entry.parent.mkdir(parents=True)
+        archive.rename(entry)
+        original = entry.read_bytes()
+        self.jsl("prepare", "--offline")
+        self.assertEqual(self.jsl("exec", "--no-sync", "hello").stdout.strip(), "[]")
+        self.jsl("migrate")
+        self.jsl("sync", "--locked", "--offline")
+        self.assertEqual(entry.read_bytes(), original)
+        self.assertFalse(archive.exists())
+        entry.write_bytes(b"damaged")
+        failure = self.jsl("sync", "--locked", "--offline", code=1)
+        self.assertIn("integrity mismatch", failure.stderr)
+        self.assertEqual(entry.read_bytes(), b"damaged")
+        self.assertEqual(self.jsl("exec", "--no-sync", "hello").stdout.strip(), "[]")
+        self.env["npm_config_cache"] = str(self.base / "empty")
+        self.assertIn("not cached", self.jsl("sync", "--offline", code=1).stderr)
 
     def test_alias_build_approval_uses_actual_name_and_cached_bytes(self):
         cached = self.fixture(scripts={"install": "echo ok > built"})

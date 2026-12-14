@@ -245,21 +245,17 @@ impl Transfer<'_> {
 
 pub(super) fn install(
     artifact: &Artifact<'_>,
-    home: &Path,
+    store: &super::download::Store<'_>,
     dest: &Path,
     mode: Mode,
-    options: &Options,
     parallel_files: bool,
 ) -> Result<Value> {
+    let open = || store.open(artifact);
     if mode == Mode::Copy {
-        return extract(artifact.open(home, options.offline)?, dest);
+        return extract(open()?, dest);
     }
-    let cache = home
-        .join("store/expanded")
-        .join(artifact.algorithm)
-        .join(crate::native::hex(&artifact.digest));
-    let open = || artifact.open(home, options.offline);
-    let index = if options.reuse {
+    let cache = artifact.expanded(store.home);
+    let index = if store.options.reuse {
         unpack(&cache, open)?
     } else {
         let archive = open()?;
