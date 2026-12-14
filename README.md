@@ -16,58 +16,32 @@ jsl run dev    # Prepare this checkout if needed, then run its dev script
 
 ## Install
 
-Download `jsl` from [GitHub Releases](https://github.com/Jelias95/jsloom/releases/latest), **not** `npm install jsl`. An unrelated linter uses the same command. Check `type -a jsl` or `Get-Command jsl -All` if the wrong program starts.
-
-### macOS and Linux
-
-Use the same commands on Intel/AMD x86-64 and ARM64. Linux releases are static executables, not tied to a distribution's glibc. Downloads need `curl`, `tar`, gzip and CA certificates. Node and native dependencies still need to match your OS: on musl Linux use a compatible system Node with npm and headers, as in `node:24-alpine`, rather than the official glibc build.
+**macOS and Linux** (Intel/AMD x64 or ARM64)
 
 ```sh
-(
-  set -e
-  tmp=$(mktemp -d)
-  trap 'rm -rf -- "$tmp"' EXIT
-  cd "$tmp"
-  release=https://github.com/Jelias95/jsloom/releases/download/v2.3.0
-  case "$(uname -s)" in Darwin) os=macos ;; Linux) os=linux ;; *) exit 1 ;; esac
-  case "$(uname -m)" in arm64|aarch64) arch=aarch64 ;; x86_64) arch=x86_64 ;; *) exit 1 ;; esac
-  asset=jsl-$os-$arch
-  curl -fLO "$release/$asset"
-  curl -fLO "$release/SHA256SUMS"
-  awk -v file="$asset" '$2 == file' SHA256SUMS > selected.sha256
-  if [ "$os" = macos ]; then shasum -a 256 -c selected.sha256; else sha256sum -c selected.sha256; fi
-  mkdir -p "$HOME/.local/bin"
-  install -m 755 "$asset" "$HOME/.local/bin/jsl"
-)
-export PATH="$HOME/.local/bin:$PATH"
-jsl --version
+curl -fsSL https://raw.githubusercontent.com/Jelias95/jsloom/main/install.sh | sh
 ```
 
-### Windows x64 (PowerShell)
-
-Use a current Windows installation with `curl.exe` and `tar.exe`. This installs for your user and updates the current session's `Path`.
+**Windows x64** (PowerShell)
 
 ```powershell
-$release = 'https://github.com/Jelias95/jsloom/releases/download/v2.3.0'
-$asset = 'jsl-windows-x86_64.exe'
-$bin = Join-Path $env:LOCALAPPDATA 'Programs\JSLoom'
-$tmp = New-TemporaryFile
-$checksums = New-TemporaryFile
-try {
-  Invoke-WebRequest -UseBasicParsing "$release/$asset" -OutFile $tmp.FullName
-  Invoke-WebRequest -UseBasicParsing "$release/SHA256SUMS" -OutFile $checksums.FullName
-  $sum = (Get-Content $checksums.FullName | Where-Object { $_.EndsWith("  $asset") }) -split '\s+'
-  if ((Get-FileHash $tmp.FullName -Algorithm SHA256).Hash -ne $sum[0]) { throw 'Invalid checksum' }
-  New-Item -ItemType Directory -Force $bin | Out-Null
-  Copy-Item $tmp.FullName (Join-Path $bin 'jsl.exe') -Force
-} finally { Remove-Item $tmp.FullName, $checksums.FullName }
-$env:Path = "$bin;$env:Path"
-jsl --version
+irm https://raw.githubusercontent.com/Jelias95/jsloom/main/install.ps1 | iex
 ```
 
-Expect `jsl 2.3.0`. Add the install directory to your user `PATH` for future sessions.
+Check with `jsl --version`. **Rerun the installer to upgrade.** No administrator privileges, Node, Rust or GitHub account required. The [shell](install.sh) and [PowerShell](install.ps1) installers select the latest release, check its SHA-256 and run the new binary before replacing `jsl`. They don't edit shell profiles.
+
+<details>
+<summary>PATH, version pins and manual installation</summary>
+
+- **macOS/Linux:** installs to `~/.local/bin/jsl`. If needed, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile and reopen the terminal.
+- **Windows:** installs to `%LOCALAPPDATA%\Programs\JSLoom\jsl.exe` and updates this session's `Path`. Add that directory to your user `Path` for future sessions.
+- **CI or custom directory:** set `JSLOOM_VERSION` (e.g. `2.3.0`) or `JSLOOM_INSTALL_DIR` (absolute directory) in the installer's environment.
+- **Manual:** download the matching binary and `SHA256SUMS` from [GitHub Releases](https://github.com/Jelias95/jsloom/releases/latest), verify the digest, and put it on `PATH` as `jsl` (`chmod +x jsl`) or `jsl.exe`. Don't use `npm install jsl`: that name is unrelated. If you already have a `jsl` linter, choose a different directory.
+- **Runtime downloads:** require `curl`, `tar`, CA certificates and gzip on Unix. The Linux CLI is static. On musl systems such as Alpine, use a compatible system Node with npm and headers (e.g. `node:24-alpine`); official Node Linux downloads require glibc.
 
 **From source:** in this repository, run `cargo install --locked --path .` with Rust 1.89+ and a C compiler for bundled SQLite. Put Cargo's bin directory on `PATH`.
+
+</details>
 
 ## First run
 
