@@ -13,7 +13,6 @@ mod store;
 mod tests;
 mod yarn;
 
-use crate::{manager, node::Node, project::Project};
 use anyhow::{Context, Result, ensure};
 pub use install::sync;
 pub use migrate::{export, migrate};
@@ -21,10 +20,7 @@ pub use publication::recover;
 pub use resolve::outdated;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::BTreeMap, env, ffi::OsString, fmt::Write as _, fs, io::Write, path::Path,
-    process::Command,
-};
+use std::{collections::BTreeMap, fmt::Write as _, fs, io::Write, path::Path, process::Command};
 
 pub const NAME: &str = "jsloom";
 pub const LOCK: &str = "jsloom.lock";
@@ -173,81 +169,4 @@ pub fn init(root: &Path, data: &Value) -> Result<()> {
     }
     println!("Initialized {} (JSLoom)", root.display());
     Ok(())
-}
-
-#[cfg(windows)]
-pub fn run(
-    home: &Path,
-    node: &Node,
-    project: &Project,
-    script: &str,
-    args: &[OsString],
-) -> Result<Command> {
-    let mut cmd = manager::command(home, node, &node.bin, "npm")?;
-    cmd.current_dir(&project.package)
-        .env("INIT_CWD", env::current_dir()?)
-        .args(["run", script, "--"])
-        .args(args);
-    Ok(cmd)
-}
-
-#[cfg(unix)]
-pub fn run(
-    home: &Path,
-    node: &Node,
-    project: &Project,
-    script: &str,
-    args: &[OsString],
-) -> Result<Command> {
-    let mut cmd = manager::command(
-        home,
-        node,
-        &project.root.join("node_modules/.bin"),
-        "/bin/sh",
-    )?;
-    let body = project.scripts[script].as_str().context("missing script")?;
-    cmd.current_dir(&project.package)
-        .env("npm_package_json", project.package.join(MANIFEST))
-        .env("INIT_CWD", env::current_dir()?);
-    let pre = format!("pre{script}");
-    let post = format!("post{script}");
-    if !project.scripts[&pre].is_string() && !project.scripts[&post].is_string() {
-        cmd.env("npm_lifecycle_script", body)
-            .env("npm_lifecycle_event", script)
-            .arg("-c");
-        if args.is_empty() {
-            cmd.arg(body);
-        } else {
-            cmd.arg(format!("{body} \"$@\""));
-        }
-        cmd.arg("jsl").args(args);
-        return Ok(cmd);
-    }
-    let mut line = String::new();
-    for event in [pre.as_str(), script, post.as_str()] {
-        let Some(text) = project.scripts[event].as_str() else {
-            continue;
-        };
-        if !line.is_empty() {
-            line.push_str(" && ");
-        }
-        let quote = |s: &str| s.replace('\'', "'\\''");
-        write!(
-            line,
-            "npm_lifecycle_event='{}' npm_lifecycle_script='{}' /bin/sh -c '{}{}' jsl",
-            quote(event),
-            quote(text),
-            quote(text),
-            if event == script && !args.is_empty() {
-                " \"$@\""
-            } else {
-                ""
-            }
-        )?;
-        if event == script && !args.is_empty() {
-            line.push_str(" \"$@\"");
-        }
-    }
-    cmd.args(["-c", &line, "jsl"]).args(args);
-    Ok(cmd)
 }

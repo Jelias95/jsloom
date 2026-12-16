@@ -104,6 +104,46 @@ class AgentTests(ProjectCase):
         )
         self.assertIn("v" + self.version, self.jsl("run", "ok").stdout)
 
+    def test_direct_workspace_arguments_environment_and_fallback(self):
+        member = self.app / "tools" / "demo"
+        package = member / "package.json"
+        data = json.loads(package.read_text())
+        data["scripts"] = {
+            "args": "node args.cjs fixed",
+            "local": "demo fixed",
+            "prechain": "echo before",
+            "chain": "node args.cjs",
+            "postchain": "echo after",
+            "shell": "node args.cjs 'two words' && echo complete",
+        }
+        package.write_text(json.dumps(data))
+        (member / "args.cjs").write_text(
+            "console.log(JSON.stringify([process.cwd(), process.env.INIT_CWD, "
+            "process.env.npm_lifecycle_event, ...process.argv.slice(2)]))"
+        )
+        (member / "bin.cjs").write_text(
+            "#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)))\n"
+        )
+        nested = member / "src"
+        nested.mkdir()
+        args = ["two words", "; exit 22", "$(echo hi)", "--flag", ""]
+        self.jsl("sync")
+        result = self.jsl("run", "--direct", "args", *args, cwd=nested)
+        self.assertEqual(
+            json.loads(result.stdout),
+            [str(member), str(nested), "args", "fixed", *args],
+        )
+        result = self.jsl("run", "--direct", "local", *args, cwd=member)
+        self.assertEqual(json.loads(result.stdout), ["fixed", *args])
+        chain = self.jsl("run", "--direct", "chain", cwd=member).stdout.splitlines()
+        self.assertLess(chain.index("before"), chain.index("after"))
+        shell = self.jsl("run", "--direct", "shell", cwd=member).stdout.splitlines()
+        self.assertEqual(json.loads(shell[-2])[-1], "two words")
+        self.assertEqual(shell[-1], "complete")
+        self.jsl("run", "--direct", "fail", code=19)
+        package.write_text(package.read_text() + "\n")
+        self.jsl("run", "--direct", "--no-sync", "args", cwd=member, code=1)
+
     def test_no_sync_does_not_bootstrap_tools(self):
         self.assertEqual(set(self.jsl("run").stdout.splitlines()), {"ok", "fail"})
         self.env["JSLOOM_MANAGED_ONLY"] = "1"

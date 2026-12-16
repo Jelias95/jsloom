@@ -4,10 +4,10 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, env, path::Path};
+use std::{collections::BTreeSet, env, path::Path, process::ExitCode};
 
 #[derive(Serialize, Deserialize)]
-struct Receipt {
+pub(crate) struct Receipt {
     key: String,
     packages: usize,
     hardlink: bool,
@@ -15,7 +15,7 @@ struct Receipt {
 }
 
 impl Receipt {
-    fn report(&self, root: &Path, state: &str, machine: bool) -> Result<()> {
+    pub fn report(&self, root: &Path, state: &str, machine: bool) -> Result<()> {
         if machine {
             crate::json(&serde_json::json!({
                 "root": root, "state": state, "packages": self.packages,
@@ -37,47 +37,87 @@ pub struct Preparation<'a> {
     pub hardlink: bool,
 }
 
-impl Preparation<'_> {
-    fn inputs(&self) -> Result<Value> {
-        let root = &self.project.root;
-        let data = manifest(root)?;
-        ensure!(
-            data.get("patchedDependencies").is_none()
-                && data.get("trustedDependencies").is_none()
-                && !root.join(".pnp.cjs").exists()
-                && !root.join(".pnp.js").exists(),
-            "manager-specific install settings require jsl sync"
-        );
-        ensure!(
-            env::var("NODE_ENV").as_deref() != Ok("production")
-                && [
-                    "npm_config_production",
-                    "npm_config_omit",
-                    "YARN_NODE_LINKER"
-                ]
-                .iter()
-                .all(|k| env::var_os(k).is_none()),
-            "prepare requires a full development install without manager overrides"
-        );
-        let mut hooks = hooks::Plan::default();
-        hooks.collect("", &data)?;
-        hooks.authorize(&[], self.hardlink, self.offline)?;
-        Ok(data)
-    }
+fn inputs(root: &Path) -> Result<Value> {
+    let data = manifest(root)?;
+    ensure!(
+        data.get("patchedDependencies").is_none()
+            && data.get("trustedDependencies").is_none()
+            && !root.join(".pnp.cjs").exists()
+            && !root.join(".pnp.js").exists(),
+        "manager-specific install settings require jsl sync"
+    );
+    ensure!(
+        env::var("NODE_ENV").as_deref() != Ok("production")
+            && [
+                "npm_config_production",
+                "npm_config_omit",
+                "YARN_NODE_LINKER"
+            ]
+            .iter()
+            .all(|k| env::var_os(k).is_none()),
+        "prepare requires a full development install without manager overrides"
+    );
+    let mut hooks = hooks::Plan::default();
+    hooks.collect("", &data)?;
+    hooks.authorize(&[], false, false)?;
+    Ok(data)
+}
 
-    fn lock(&self, data: &Value) -> Result<Lock> {
-        if self.project.manager == NAME {
-            read_lock(&self.project.root)
-        } else {
-            migrate::import(&self.project.root, data)
+fn lock(project: &Project, data: &Value) -> Result<Lock> {
+    let lock = if project.manager == NAME {
+        read_lock(&project.root)?
+    } else {
+        migrate::import(&project.root, data)?
+    };
+    ensure!(
+        lock.packages.values().all(|v| v["link"] != true),
+        "local links require jsl sync"
+    );
+    Ok(lock)
+}
+
+pub fn preview(project: &Project, db: &Registry, machine: bool) -> Result<ExitCode> {
+    let root = &project.root;
+    let inspect = || -> Result<usize> {
+        db.require_idle(root)?;
+        publication::require_owned(root, db)?;
+        let data = inputs(root)?;
+        let lock = lock(project, &data)?;
+        let active = graph::validate(&data, &lock.packages)?;
+        for path in &active {
+            ensure!(
+                lock.packages[*path]["hasInstallScript"] != true,
+                "{path} declares install scripts; review before using jsl sync"
+            );
+        }
+        Ok(active.len())
+    };
+    let result = inspect();
+    if machine {
+        crate::json(&serde_json::json!({
+            "root": root, "manager": project.manager, "dry_run": true,
+            "state": if result.is_ok() { "compatible" } else { "blocked" },
+            "packages": result.as_ref().ok(),
+            "reason": result.as_ref().err().map(|err| format!("{err:#}")),
+        }))?;
+    } else {
+        match &result {
+            Ok(count) => println!(
+                "{}: compatible lock ({count} packages); run jsl prepare to verify archives",
+                root.display()
+            ),
+            Err(err) => eprintln!("{}: preparation blocked: {err:#}", root.display()),
         }
     }
+    Ok(if result.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
 
+impl Preparation<'_> {
     fn install(&self, lock: &Lock, active: &BTreeSet<&str>, target: &Path) -> Result<()> {
-        ensure!(
-            lock.packages.values().all(|v| v["link"] != true),
-            "local links require jsl sync"
-        );
         let options = store::Options {
             offline: self.offline,
             hardlink: self.hardlink,
@@ -95,18 +135,18 @@ impl Preparation<'_> {
     }
 
     pub fn snapshot(&self) -> Result<()> {
-        let data = self.inputs()?;
-        let lock = self.lock(&data)?;
+        let data = inputs(&self.project.root)?;
+        let lock = lock(self.project, &data)?;
         let active = graph::validate(&data, &lock.packages)?;
         std::fs::create_dir(self.project.root.join("node_modules"))?;
         self.install(&lock, &active, &self.project.root)
     }
 
-    pub fn checkout(&self, db: &Registry, guard: &ProjectGuard, machine: bool) -> Result<()> {
+    pub fn checkout(&self, db: &Registry, guard: &ProjectGuard) -> Result<(Receipt, &'static str)> {
         let root = &self.project.root;
         let stamp = || self.project.stamp(self.runtime, self.manager);
         let original = stamp()?;
-        let data = self.inputs()?;
+        let data = inputs(root)?;
         let target = format!(
             "{}-{}-{}",
             crate::platform::NPM_OS,
@@ -116,23 +156,26 @@ impl Preparation<'_> {
         let saved = db
             .prepared(root)?
             .and_then(|raw| serde_json::from_str::<Receipt>(&raw).ok());
-        if let Some(receipt) = &saved
-            && receipt.target == target
-            && receipt.hardlink == self.hardlink
-            && db.current(root, &original)?
-        {
-            let file = if self.project.manager == NAME {
-                LOCK
-            } else {
-                migrate::source(root)?
-            };
-            ensure!(
-                root.join(file).symlink_metadata()?.is_file(),
-                "{file} must be a regular file"
-            );
-            return receipt.report(root, "current", machine);
-        }
-        let lock = self.lock(&data)?;
+        let saved_key = match saved {
+            Some(receipt)
+                if receipt.target == target
+                    && receipt.hardlink == self.hardlink
+                    && db.current(root, &original)? =>
+            {
+                let file = if self.project.manager == NAME {
+                    LOCK
+                } else {
+                    migrate::source(root)?
+                };
+                ensure!(
+                    root.join(file).symlink_metadata()?.is_file(),
+                    "{file} must be a regular file"
+                );
+                return Ok((receipt, "current"));
+            }
+            other => other.map(|receipt| receipt.key),
+        };
+        let lock = lock(self.project, &data)?;
         let active = graph::validate(&data, &lock.packages)?;
         let mut hash = Sha256::new();
         serde_json::to_writer(
@@ -170,13 +213,13 @@ impl Preparation<'_> {
             Ok(())
         };
         guard.exclusive(root)?;
-        if saved.is_some_and(|r| r.key == receipt.key)
+        if saved_key.is_some_and(|key| key == receipt.key)
             && root.join("node_modules").is_dir()
             && !publication::unmanaged(root, db)?
         {
             check()?;
             record()?;
-            return receipt.report(root, "current", machine);
+            return Ok((receipt, "current"));
         }
         publication::prepare_modules(
             root,
@@ -185,6 +228,6 @@ impl Preparation<'_> {
             check,
             record,
         )?;
-        receipt.report(root, "prepared", machine)
+        Ok((receipt, "prepared"))
     }
 }

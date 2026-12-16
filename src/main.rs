@@ -11,6 +11,7 @@ mod parallel;
 mod platform;
 mod project;
 mod registry;
+mod script;
 mod session;
 mod shell;
 mod tools;

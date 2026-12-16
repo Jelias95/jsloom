@@ -30,6 +30,46 @@ pub(crate) fn executable(bin: &Path, program: &str) -> PathBuf {
 }
 
 pub fn command(home: &Path, node: &Node, bin: &Path, program: &str) -> Result<Command> {
+    command_with_paths(home, node, bin, program, std::iter::empty())
+}
+
+fn project_bins(project: &Project) -> impl Iterator<Item = PathBuf> + '_ {
+    project
+        .package
+        .ancestors()
+        .take_while(|dir| dir.starts_with(&project.root))
+        .map(|dir| dir.join("node_modules/.bin"))
+}
+
+pub fn script_command(
+    home: &Path,
+    node: &Node,
+    project: &Project,
+    manager: Option<&Manager>,
+    program: &Path,
+) -> Result<Command> {
+    command_with_paths(
+        home,
+        node,
+        manager.map_or(&node.bin, |pm| &pm.bin),
+        program.to_str().context("binary path must be UTF-8")?,
+        project_bins(project),
+    )
+}
+
+pub fn local_path(project: &Project, name: &str) -> Option<PathBuf> {
+    project_bins(project)
+        .map(|bin| executable(&bin, name))
+        .find(|file| file.is_file())
+}
+
+fn command_with_paths(
+    home: &Path,
+    node: &Node,
+    bin: &Path,
+    program: &str,
+    paths: impl Iterator<Item = PathBuf>,
+) -> Result<Command> {
     #[cfg(windows)]
     let mut cmd = if bin == node.bin && matches!(program, "npm" | "npx") {
         let mut cmd = Command::new(bin.join("node.exe"));
@@ -42,9 +82,8 @@ pub fn command(home: &Path, node: &Node, bin: &Path, program: &str) -> Result<Co
     let mut cmd = Command::new(bin.join(program));
     let path = env::var_os("PATH").unwrap_or_default();
     let path = env::join_paths(
-        (bin != node.bin)
-            .then(|| bin.to_owned())
-            .into_iter()
+        paths
+            .chain((bin != node.bin).then(|| bin.to_owned()))
             .chain([node.bin.clone(), home.join("bin")])
             .chain(env::split_paths(&path)),
     )?;
@@ -475,40 +514,10 @@ impl Manager {
             cmd.args(["run", "--binaries-only", name]).args(args);
             return Ok(cmd);
         }
-        let mut bins = Vec::new();
-        for dir in project.package.ancestors() {
-            bins.push(dir.join("node_modules/.bin"));
-            if dir == project.root {
-                break;
-            }
-        }
-        let target = bins
-            .iter()
-            .find(|bin| executable(bin, name).is_file())
+        let target = local_path(project, name)
             .with_context(|| format!("no installed binary {name:?} in this project"))?;
-        let mut cmd = command(
-            home,
-            node,
-            manager.map_or(&node.bin, |pm| &pm.bin),
-            target
-                .join(name)
-                .to_str()
-                .context("binary path must be UTF-8")?,
-        )?;
-        let existing = cmd
-            .get_envs()
-            .find_map(|(key, val)| {
-                if key.eq_ignore_ascii_case("PATH") {
-                    val
-                } else {
-                    None
-                }
-            })
-            .context("missing execution PATH")?;
-        let path = env::join_paths(bins.into_iter().chain(env::split_paths(existing)))?;
-        cmd.current_dir(&project.package)
-            .env("PATH", path)
-            .args(args);
+        let mut cmd = script_command(home, node, project, manager, &target)?;
+        cmd.current_dir(&project.package).args(args);
         Ok(cmd)
     }
 

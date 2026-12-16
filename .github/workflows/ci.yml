@@ -190,6 +190,17 @@ jobs:
           cargo build --locked --release --target "$TARGET"
           cp "target/$TARGET/release/jsl${{ runner.os == 'Windows' && '.exe' || '' }}" "$ASSET"
           python tests/desktop.py "$ASSET"
+      - name: Compare warm launch against Node and npm
+        if: matrix.asset == 'jsl-linux-x86_64'
+        run: |
+          set -o pipefail
+          export FNM_DIR="$RUNNER_TEMP/fnm"
+          install="$FNM_DIR/node-versions/$(node -v)/installation"
+          mkdir -p "$install"
+          prefix="$(dirname "$(dirname "$(node -p process.execPath)")")"
+          ln -s "$prefix/bin" "$prefix/lib" "$prefix/include" "$install"
+          python bench/launch.py --binary "./$ASSET" --runs 11 --check | tee launch.json
+          jq -r '.timings_ms | to_entries[] | "\(.key): \(.value.median) ms median, \(.value.p95) ms p95  "' launch.json >> "$GITHUB_STEP_SUMMARY"
       - if: runner.os == 'Linux'
         run: |
           file "$ASSET" | grep static

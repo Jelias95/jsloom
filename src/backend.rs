@@ -64,11 +64,22 @@ impl Backend {
             Action::Run {
                 script: Some(script),
                 args,
+                direct,
                 ..
             }
-            | Action::Isolate { script, args, .. } => match self {
-                Self::Native => native::run(home, node, project, script, args),
-                Self::Compatibility(pm) => pm.run(home, node, &project.package, script, args),
+            | Action::Isolate {
+                script,
+                args,
+                direct,
+                ..
+            } => match self {
+                Self::Compatibility(pm) if !direct => {
+                    pm.run(home, node, &project.package, script, args)
+                }
+                Self::Compatibility(pm) => {
+                    crate::script::run(home, node, project, Some(pm), script, args)
+                }
+                Self::Native => crate::script::run(home, node, project, None, script, args),
             },
             Action::Exec { binary, args, .. } => {
                 let pm = match self {
@@ -119,8 +130,21 @@ pub fn execute(
     }
     let root = &project.root;
     let launch = matches!(action, Action::Run { .. } | Action::Exec { .. });
-    let preparing = matches!(action, Action::Prepare { .. });
+    let preparing = matches!(
+        action,
+        Action::Prepare { .. }
+            | Action::Run { prepare: true, .. }
+            | Action::Exec { prepare: true, .. }
+    );
     let guard = ProjectGuard::acquire(home, root, launch || preparing)?;
+    if let Action::Prepare {
+        dry_run: true,
+        json,
+        ..
+    } = action
+    {
+        return native::prepare::preview(project, &db, *json);
+    }
     if preparing || matches!(action, Action::Sync { .. }) {
         if let Some(journal) = db.pending(root)? {
             guard.exclusive(root)?;
@@ -157,25 +181,23 @@ pub fn execute(
             | Action::Prepare { offline: true, .. }
     );
     let (node, backend) = Backend::select(home, project, allow_install)?;
-    if let Action::Prepare {
-        offline,
-        hardlink,
-        json,
-    } = action
-    {
-        native::prepare::Preparation {
+    if preparing {
+        let offline = matches!(action, Action::Prepare { offline: true, .. });
+        let hardlink = matches!(action, Action::Prepare { hardlink: true, .. });
+        let (receipt, state) = native::prepare::Preparation {
             home,
             project,
             runtime: &node.version,
             manager: backend.id(),
-            offline: *offline,
-            hardlink: *hardlink,
+            offline,
+            hardlink,
         }
-        .checkout(&db, &guard, *json)?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    let warm = launch && db.current(root, &project.stamp(&node.version, backend.id())?)?;
-    if !warm {
+        .checkout(&db, &guard)?;
+        if let Action::Prepare { json, .. } = action {
+            receipt.report(root, state, *json)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    } else if !launch || !db.current(root, &project.stamp(&node.version, backend.id())?)? {
         ensure!(
             allow_install || matches!(action, Action::Sync { .. }),
             "dependencies not current in {}; run jsl sync",

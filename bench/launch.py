@@ -92,6 +92,8 @@ def benchmark(options, tmp):
             ("scan", ["scan", "."], roots),
         ]:
             cases[label + " " + task] = ([binary, *args], cwd)
+        if label == "candidate":
+            cases["candidate direct"] = ([binary, "run", "--direct", "probe"], work)
     cases["direct npm"] = (["npm", "run", "probe"], work)
     times = {key: [] for key in cases}
     order = list(cases)
@@ -138,8 +140,20 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", type=executable)
     parser.add_argument("--projects", type=int, default=100)
     parser.add_argument("--runs", type=int, default=21)
+    parser.add_argument(
+        "--check", action="store_true", help="Guard warm launch cost vs Node and npm"
+    )
     opts = parser.parse_args()
     if opts.runs < 2 or opts.projects < 1:
         parser.error("need at least two runs and one project")
     with tempfile.TemporaryDirectory() as name:
-        print(json.dumps(benchmark(opts, Path(name)), indent=2))
+        report = benchmark(opts, Path(name))
+        print(json.dumps(report, indent=2))
+        if opts.check:
+            timings = report["timings_ms"]
+            fast = timings["candidate direct"]["median"]
+            if (
+                fast > 2 * timings["direct node"]["median"]
+                or fast > 0.75 * timings["direct npm"]["median"]
+            ):
+                raise SystemExit("direct runner lost its startup advantage")

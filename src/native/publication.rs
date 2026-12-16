@@ -28,7 +28,7 @@ pub(super) fn unmanaged(root: &Path, db: &Registry) -> Result<bool> {
     Ok(db.stamp(root)?.is_none())
 }
 
-fn require_owned(root: &Path, db: &Registry) -> Result<()> {
+pub(super) fn require_owned(root: &Path, db: &Registry) -> Result<()> {
     ensure!(
         !unmanaged(root, db)?,
         "unmanaged or replaced node_modules: move it aside before installing"
