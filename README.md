@@ -7,9 +7,8 @@
 **Run JavaScript projects with the Node version and package manager each checkout expects.** `jsl` reads your existing pins and lockfiles, finds or installs the tools, and runs the package script. No shell hook, daemon, global Node install or new project file is required.
 
 ```sh
-jsl info       # Which project, Node and manager did it find?
-jsl run        # Which scripts can I run?
-jsl run dev    # Prepare this checkout if needed, then run its dev script
+jsl info       # See the selected tools, install status and available scripts
+jsl run dev    # Install if needed, then run the project's dev script
 ```
 
 [Install](#install) · [First run](#first-run) · [Worktrees and agents](#worktrees-and-agents) · [Native mode](#native-mode) · [Storage](#storage) · [Troubleshooting](#troubleshooting) · [Development](#development)
@@ -45,16 +44,9 @@ Check with `jsl --version`. **Rerun the installer to upgrade.** No administrator
 
 ## First run
 
-Start in a directory containing `package.json` or one of its subdirectories. In an unfamiliar checkout, inspect first:
+In an existing checkout, start with **`jsl info`**. It shows the project, selected Node and package manager, install status and a short list of scripts. Use `jsl run` for the full list or `jsl info --json` for automation. None of these commands install dependencies or run project code.
 
-```sh
-jsl info --json
-jsl run
-```
-
-These commands don't install dependencies or execute project code. Check `root`, `package`, `node`, `manager` and `scripts`. In a workspace, JSLoom prepares the root but runs the script in the selected member.
-
-In a **trusted** project, use a listed script:
+In a **trusted** project, pick a script and run it. You don't need a separate install step. In a workspace, JSLoom installs at the root and runs the script in the selected member.
 
 ```sh
 jsl run test                  # Sync if needed, then run test
@@ -64,9 +56,12 @@ jsl node -p process.execPath  # Show the selected Node; no dependency sync
 jsl doctor                    # Check the recorded install against current inputs
 ```
 
-The first run can download tools and packages. Later runs check the installation and hash the manifests, lockfiles, selected configuration and tool versions. `jsl sync` forces a fresh install attempt. **Installs and scripts can execute code, use credentials and change files.** JSLoom is not a sandbox.
+The first run can download tools and packages. Later runs check the installed tree and hash project inputs. **Installs and scripts can execute code, use credentials and change files.** JSLoom is not a sandbox.
 
-### Faster without migrating
+Use `jsl sync` to force a dependency install. `jsl install node@22` installs a **tool**, not the project's dependencies. For examples and options, try `jsl help run` or `jsl --help`.
+
+<details>
+<summary>Optional: speed up repeated runs without migrating</summary>
 
 ```sh
 jsl prepare --dry-run --json        # Check the lock locally; doesn't install or run anything
@@ -77,6 +72,8 @@ jsl run --direct --no-sync test     # Repeat without allowing another install
 The flags solve different problems. **`--prepare`** on `run` or `exec` uses [the locked installer](#prepare-a-worktree-without-migrating) instead of your manager's installer. **`--direct`** on `run` or `isolate` avoids starting a manager for plain commands such as `node test.cjs` or `tsc --noEmit`. It doesn't change how dependencies are installed. Put flags before the script name.
 
 Direct execution preserves the package directory, workspace binary search path, forwarded arguments, exit status, `INIT_CWD`, `npm_package_json` and `npm_lifecycle_event`/`npm_lifecycle_script`. It doesn't reproduce every manager-specific environment variable or plugin. Scripts with shell syntax, quotes, pre/post hooks, Plug'n'Play or a Bun-only runtime keep their usual runner. Use plain `jsl run test` for exact manager behavior.
+
+</details>
 
 ### Which mode should I use?
 
@@ -336,7 +333,7 @@ For installation comparisons, run `python3 -B bench/prepare.py /path/to/bun-proj
 
 For first-install timings, run `python3 -B bench/first.py /path/to/npm-project --binary "$JSLOOM_BIN" --baseline /path/to/older/jsl`. Use a supported standalone `package-lock.json` and an installed Node with npm. It runs `npm ci --ignore-scripts` in a temporary copy, then compares native `sync --locked` and adaptive `prepare` with an empty or populated npm cache. Each sample gets a new checkout and JSLoom home; results are median milliseconds including network time.
 
-**Code map:** [commands](src/cli.rs) · [selection and freshness](src/project.rs) · [execution](src/backend.rs) · [compatibility](src/manager.rs) · [native installer](src/native/install.rs) · [hook policy](src/native/hooks.rs) · [publication and recovery](src/native/publication.rs) · [registry](src/registry.rs)
+**Code map:** [CLI options](src/cli.rs) · [dispatch](src/main.rs) · [setup](src/cli/setup.rs) · [reports](src/cli/report.rs) · [project selection](src/project.rs) · [launch and sync policy](src/backend.rs) · [compatibility](src/manager.rs) · [native installer](src/native/install.rs) · [hook policy](src/native/hooks.rs) · [recovery](src/native/publication.rs) · [registry](src/registry.rs) · [inventory and health](src/registry/inventory.rs)
 
 The [lease model](tests/model.py) explores 419 reachable states with concurrent launchers, an editor, a disposable process tree and garbage collection. Removing the preparation gate or lease inheritance must produce counterexamples. [Z3 checks](tests/proofs.py) cover file exchange and recovery invariants, compare the real CLI against 144 peer graphs and 360 migration cases, and detect the removal of each of six migration guards. The migration cases vary source identity, lock bytes, manifest drift, native edits, direction and preview mode.
 

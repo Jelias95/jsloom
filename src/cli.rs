@@ -1,26 +1,81 @@
-use clap::{Parser, Subcommand};
+pub mod report;
+pub mod setup;
+
+use clap::{Args, Parser, Subcommand};
 use std::{ffi::OsString, path::PathBuf};
+
+const HELP: &str = "\
+{about}
+
+{usage-heading} {usage}
+
+Start here:
+  jsl info           Check the project, Node version and package manager
+  jsl run            List package scripts
+  jsl run dev        Install if needed and run the dev script
+  jsl add zod        Add a dependency
+  jsl init --native  Start a new project using JSLoom's installer
+
+Commands:
+  Project       info  run  exec  node  doctor  init
+  Dependencies  sync  add  remove  outdated  prepare  migrate  export
+  Worktrees     worktrees  isolate  scan  list  dashboard
+  Tools         install  pin  env  x  tool
+  Storage       storage  sleep  clean  gc
+
+Options:
+{options}
+
+Run 'jsl help <command>' for details. Run 'jsl' to browse projects.
+";
+
 #[derive(Parser)]
-#[command(name = "jsl", version, about)]
+#[command(name = "jsl", version, about, help_template = HELP)]
 pub struct Cli {
     /// Select a project directory.
     #[arg(short = 'C', long, global = true)]
     pub directory: Option<PathBuf>,
-    /// Choose a manager for an unpinned project. Never overrides a lockfile.
-    #[arg(long, global = true, value_parser = ["npm", "pnpm", "yarn", "bun", "jsloom"])]
+    /// If unpinned: npm, pnpm, yarn, bun or jsloom.
+    #[arg(long, global = true, hide_possible_values = true, value_parser = ["npm", "pnpm", "yarn", "bun", "jsloom"])]
     pub manager: Option<String>,
     #[command(subcommand)]
     pub action: Option<Action>,
+}
+
+#[derive(Args)]
+pub struct LaunchOptions {
+    /// Require current dependencies and installed tools.
+    #[arg(long)]
+    pub no_sync: bool,
+    /// Use a supported lock without install hooks.
+    #[arg(long, conflicts_with = "no_sync")]
+    pub prepare: bool,
+}
+
+impl LaunchOptions {
+    pub fn mode(&self) -> crate::backend::LaunchMode {
+        use crate::backend::LaunchMode;
+        if self.no_sync {
+            LaunchMode::Current
+        } else if self.prepare {
+            LaunchMode::Prepare
+        } else {
+            LaunchMode::Auto
+        }
+    }
 }
 
 #[derive(Subcommand)]
 pub enum Action {
     /// Discover projects without installing dependencies or adopting existing trees.
     Scan {
+        /// Folder to search.
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// Maximum directory depth to search.
         #[arg(long, default_value_t = 4)]
         depth: usize,
+        /// Print a JSON array of discovered projects.
         #[arg(long)]
         json: bool,
     },
@@ -28,20 +83,26 @@ pub enum Action {
     Dashboard,
     /// Print activation for POSIX shells or PowerShell on Windows.
     Env {
+        /// Remove JSLoom shims from the shell search path.
         #[arg(long)]
         off: bool,
     },
     /// Preview unused managed runtimes, caches and missing checkouts.
     Gc {
+        /// Delete eligible items instead of previewing.
         #[arg(long)]
         apply: bool,
     },
     /// Initialize with pnpm (default), a selected manager or the native backend.
     Init {
+        /// Create package.json and jsloom.lock without a package manager.
         #[arg(long)]
         native: bool,
     },
-    /// Prepare a locked checkout from verified packages without migrating or running hooks.
+    /// Install from a supported lock without migrating or running install hooks.
+    #[command(
+        after_help = "Check first: jsl prepare --dry-run --json\nFor workspaces or manager-specific installs, use 'jsl sync'."
+    )]
     Prepare {
         /// Check local lock and manifest compatibility without installing or fetching.
         #[arg(long, conflicts_with_all = ["offline", "hardlink"])]
@@ -52,11 +113,13 @@ pub enum Action {
         /// Share read-only inodes (trusted checkouts on one filesystem only).
         #[arg(long)]
         hardlink: bool,
+        /// Print a machine-readable report.
         #[arg(long)]
         json: bool,
     },
     /// Run a script in a disposable Git snapshot. Not a security sandbox.
     Isolate {
+        /// Local Git revision to archive.
         #[arg(long = "ref", default_value = "HEAD")]
         revision: String,
         /// Require installed tools and cached packages (does not restrict the script).
@@ -65,47 +128,68 @@ pub enum Action {
         /// Prefer direct Node and local binary launches for simple scripts.
         #[arg(long)]
         direct: bool,
+        /// Package script to run in the snapshot.
         script: String,
+        /// Arguments forwarded to the script.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
     /// Import a locked dependency graph without rewriting the original files.
     Migrate {
+        /// Preview the migration without changing project files.
         #[arg(long)]
         dry_run: bool,
+        /// Restore the original manager if both locks are unchanged.
         #[arg(long)]
         rollback: bool,
         /// Also fetch and stage locked packages outside the checkout. Runs no hooks.
         #[arg(long, conflicts_with = "rollback")]
         verify: bool,
+        /// Print a machine-readable migration report.
         #[arg(long)]
         json: bool,
     },
     /// Write a portable manager lockfile without overwriting existing files.
+    #[command(after_help = "Choose a target with --manager npm (default), pnpm or yarn.")]
     Export {
+        /// Check export compatibility without writing a lock.
         #[arg(long)]
         dry_run: bool,
         /// Write into an existing directory instead of the project root.
         #[arg(long)]
         output_dir: Option<PathBuf>,
     },
-    /// Install a runtime or manager, e.g. node@22, bun@1, deno@2 or pnpm@10.
-    Install { spec: String },
+    /// Install a runtime or manager, not project dependencies.
+    #[command(
+        arg_required_else_help = true,
+        after_help = "Examples: jsl install node@22, jsl install pnpm@10\nFor project dependencies, use 'jsl sync' or just 'jsl run <script>'."
+    )]
+    Install {
+        /// Tool and version, e.g. node@22 or pnpm@10.
+        spec: String,
+    },
     /// Resolve node@<version> and write an exact .node-version.
-    Pin { spec: String },
+    Pin {
+        /// Node release or range, e.g. node@22.
+        spec: String,
+    },
     /// Show project selection without downloading or running code.
     Info {
+        /// Print project paths, scripts, selected tools and status as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Check recorded environments for missing or stale dependencies.
     Doctor {
+        /// Check every recorded installation.
         #[arg(long)]
         all: bool,
+        /// Print JSON. A failing check still returns a nonzero exit code.
         #[arg(long)]
         json: bool,
     },
-    /// Install dependencies even if the project looks current.
+    /// Install project dependencies even if they look current.
+    #[command(after_help = "Usually 'jsl run <script>' is enough. It syncs only when needed.")]
     Sync {
         /// Native: reject drift instead of resolving new versions.
         #[arg(long)]
@@ -120,45 +204,48 @@ pub enum Action {
         #[arg(long, value_name = "PACKAGE@VERSION|root")]
         allow_build: Vec<String>,
     },
-    /// List scripts, or sync when necessary and run a package script.
+    /// List scripts, or install dependencies if needed and run a script.
+    #[command(
+        after_help = "Examples:\n  jsl run                     List scripts without installing\n  jsl run test -- --watch     Pass --watch to the test script\n  jsl run --no-sync test      Run only if already set up\n\nPut JSLoom options before the script name."
+    )]
     Run {
-        /// Require an existing runtime, manager and up-to-date install.
-        #[arg(long)]
-        no_sync: bool,
-        /// Prepare from the lock without install hooks or migration, then launch.
-        #[arg(long, requires = "script", conflicts_with = "no_sync")]
-        prepare: bool,
-        /// Prefer direct Node and local binary launches; complex scripts keep their runner.
+        #[command(flatten)]
+        options: LaunchOptions,
+        /// Skip manager startup for simple Node scripts and local binaries.
         #[arg(long, requires = "script")]
         direct: bool,
+        /// Package script to run. Omit to list scripts.
+        #[arg(required_if_eq("prepare", "true"))]
         script: Option<String>,
+        /// Arguments forwarded to the script.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
-    /// Launch a project's installed executable without fetching a standalone package.
+    /// Run an installed project binary. Use 'jsl x' to fetch a standalone package.
     Exec {
-        /// Require an existing runtime, manager and up-to-date install.
-        #[arg(long)]
-        no_sync: bool,
-        /// Prepare from the lock without install hooks or migration, then launch.
-        #[arg(long, conflicts_with = "no_sync")]
-        prepare: bool,
+        #[command(flatten)]
+        options: LaunchOptions,
+        /// Binary name, e.g. tsc.
         binary: String,
+        /// Arguments forwarded to the binary.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
     /// Launch the selected Node runtime without syncing dependencies.
     Node {
+        /// Arguments forwarded to Node.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
     /// Add dependencies through the project's package manager.
     Add {
+        /// Add as a development dependency.
         #[arg(short = 'D', long)]
         dev: bool,
         /// Trust lifecycle scripts for this exact package@version or root, once.
         #[arg(long, value_name = "PACKAGE@VERSION|root")]
         allow_build: Vec<String>,
+        /// Packages to add, optionally with a version or range.
         #[arg(required = true)]
         packages: Vec<String>,
     },
@@ -167,11 +254,13 @@ pub enum Action {
         /// Trust lifecycle scripts for this exact package@version or root, once.
         #[arg(long, value_name = "PACKAGE@VERSION|root")]
         allow_build: Vec<String>,
+        /// Direct dependencies to remove.
         #[arg(required = true)]
         packages: Vec<String>,
     },
     /// Run a package on demand using the managed npm exec cache.
     X {
+        /// Package followed by arguments for its executable.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
@@ -182,11 +271,13 @@ pub enum Action {
     },
     /// Report outdated dependencies via each project's native manager.
     Outdated {
+        /// Check every recorded installation.
         #[arg(long)]
         all: bool,
     },
     /// List discovered and managed projects.
     List {
+        /// Print a JSON array of projects.
         #[arg(long)]
         json: bool,
         /// Use registry data only; no scan or live health checks.
@@ -195,8 +286,10 @@ pub enum Action {
     },
     /// Discover and list this Git repository's linked checkouts and their projects.
     Worktrees {
+        /// Print a JSON array of worktree projects.
         #[arg(long)]
         json: bool,
+        /// Maximum directory depth to search.
         #[arg(long, default_value_t = 4)]
         depth: usize,
     },
@@ -204,16 +297,21 @@ pub enum Action {
     Storage,
     /// Preview removing a registered root node_modules. Use --apply to remove it.
     Sleep {
+        /// Project to sleep, defaulting to the current project.
         path: Option<PathBuf>,
+        /// Remove the managed install instead of previewing.
         #[arg(long)]
         apply: bool,
     },
     /// Forget vanished projects or sleep inactive installs (preview by default).
     Clean {
+        /// Forget missing projects (default if --inactive is omitted).
         #[arg(long)]
         unused: bool,
+        /// Sleep restorable installs unused for e.g. 90d.
         #[arg(long, value_name="DAYS", value_parser=days)]
         inactive: Option<u64>,
+        /// Apply the proposed cleanup.
         #[arg(long)]
         apply: bool,
     },
@@ -221,24 +319,15 @@ pub enum Action {
 
 #[derive(Subcommand)]
 pub enum Tool {
+    /// Install a package and expose its executable in JSLoom's bin directory.
     Install { package: String },
 }
 
 fn days(s: &str) -> Result<u64, String> {
-    s.trim_end_matches('d')
+    s.strip_suffix('d')
+        .unwrap_or(s)
         .parse::<u64>()
         .ok()
         .filter(|n| *n <= 365000)
         .ok_or_else(|| "expected days, e.g. 90d".into())
-}
-
-impl Action {
-    pub fn builds(&self) -> &[String] {
-        match self {
-            Self::Sync { allow_build, .. }
-            | Self::Add { allow_build, .. }
-            | Self::Remove { allow_build, .. } => allow_build,
-            _ => &[],
-        }
-    }
 }

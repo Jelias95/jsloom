@@ -104,6 +104,48 @@ class AgentTests(ProjectCase):
         )
         self.assertIn("v" + self.version, self.jsl("run", "ok").stdout)
 
+    def test_missing_tree_is_not_rescued_by_an_unrelated_pnp_marker(self):
+        self.jsl("sync")
+        modules = self.app / "node_modules"
+        saved = self.app / "saved"
+        modules.rename(saved)
+        (self.app / ".pnp.cjs").touch()
+        self.jsl("run", "--no-sync", "ok", code=1)
+        for command, code in [("info", 0), ("doctor", 1)]:
+            result = self.jsl(command, "--json", code=code)
+            self.assertEqual(
+                json.loads(result.stdout)["status"], "missing dependencies"
+            )
+            self.assertEqual(result.stderr, "")
+        self.jsl("doctor", "--all", code=1)
+        self.jsl("doctor", "--all", "--json", code=1)
+        saved.rename(modules)
+        self.jsl("doctor", "--all")
+        self.assertIn("v" + self.version, self.jsl("run", "--no-sync", "ok").stdout)
+
+    def test_invalid_launch_never_runs_install_hooks(self):
+        data = json.loads(self.manifest.read_text())
+        data["scripts"]["postinstall"] = "touch installed"
+        self.manifest.write_text(json.dumps(data))
+        for args, code in [
+            (["exec", "../tool"], 1),
+            (["run", "absent"], 1),
+            (["run", "--prepare"], 2),
+            (["run", "--direct"], 2),
+            (["run", "--prepare", "--no-sync", "ok"], 2),
+            (["exec", "--no-sync", "--prepare", "demo"], 2),
+        ]:
+            self.jsl(*args, code=code)
+            self.assertFalse((self.app / "installed").exists(), args)
+            self.assertFalse((self.app / "package-lock.json").exists(), args)
+        self.jsl("run", "ok")
+        self.assertTrue((self.app / "installed").exists())
+
+    def test_cleanup_rejects_malformed_duration_before_removing_anything(self):
+        self.jsl("sync")
+        self.jsl("clean", "--inactive", "0dd", "--apply", code=2)
+        self.assertIn("v" + self.version, self.jsl("run", "--no-sync", "ok").stdout)
+
     def test_direct_workspace_arguments_environment_and_fallback(self):
         member = self.app / "tools" / "demo"
         package = member / "package.json"

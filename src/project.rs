@@ -17,6 +17,21 @@ pub const LOCKS: &[(&str, &str)] = &[
     ("bun.lockb", "bun"),
 ];
 
+#[derive(Clone, Copy)]
+pub enum Edit<'a> {
+    Add { packages: &'a [String], dev: bool },
+    Remove(&'a [String]),
+}
+
+#[derive(Default)]
+pub struct Install<'a> {
+    pub edit: Option<Edit<'a>>,
+    pub locked: bool,
+    pub offline: bool,
+    pub hardlink: bool,
+    pub allow_build: &'a [String],
+}
+
 pub struct Project {
     pub root: PathBuf,
     pub package: PathBuf,
@@ -164,19 +179,11 @@ fn manager(dir: &Path, data: &Value, preferred: Option<&str>) -> Result<String> 
     if let Some(spec) = pin {
         return Ok(spec.to_owned());
     }
-    Ok(match name {
-        "pnpm" => "pnpm@10".into(),
-        "bun" => "bun@1".into(),
-        "yarn"
-            if dir.join(".yarnrc.yml").is_file()
-                || (locked.is_some()
-                    && fs::read_to_string(dir.join("yarn.lock"))?.contains("__metadata:")) =>
-        {
-            "yarn@4".into()
-        }
-        "yarn" => "yarn@1".into(),
-        _ => "npm".into(),
-    })
+    let modern_yarn = name == "yarn"
+        && (dir.join(".yarnrc.yml").is_file()
+            || (locked.is_some()
+                && fs::read_to_string(dir.join("yarn.lock"))?.contains("__metadata:")));
+    Ok(crate::manager::default_spec(name, modern_yarn).into())
 }
 
 // Stop at a checkout boundary, even in a .worktrees directory nested
@@ -279,13 +286,34 @@ impl Project {
     }
 
     pub fn script(&self, name: &str) -> Result<()> {
-        if name.starts_with('-') || !self.scripts[name].is_string() {
-            bail!(
-                "no script {name:?} in {}; use `jsl run` to list scripts",
-                self.package.display()
-            );
+        if !name.starts_with('-') && self.scripts[name].is_string() {
+            return Ok(());
         }
-        Ok(())
+        let choices = self.script_summary();
+        ensure!(
+            !choices.is_empty(),
+            "no scripts defined in {}",
+            self.package.join("package.json").display()
+        );
+        bail!(
+            "no script {name:?} in {}; available: {choices}",
+            self.package.display()
+        )
+    }
+
+    pub fn script_summary(&self) -> String {
+        let mut names = self.script_names();
+        let mut choices = String::new();
+        for script in names.by_ref().take(8) {
+            if !choices.is_empty() {
+                choices.push_str(", ");
+            }
+            choices.extend(script.escape_default());
+        }
+        if names.next().is_some() {
+            choices.push_str(", ... (list all with `jsl run`)");
+        }
+        choices
     }
 
     // Hash content, not mtimes: worktrees and branch switches can preserve timestamps.

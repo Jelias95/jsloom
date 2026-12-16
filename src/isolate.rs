@@ -1,4 +1,4 @@
-use crate::{backend, cli::Action, discovery, project::Project};
+use crate::{backend, discovery, project::Project};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File},
@@ -41,8 +41,6 @@ fn unpack(mut input: impl Read, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A snapshot never contains dependency trees or nested Git metadata.
-/// Windows filesystems are case-insensitive, so match loosely.
 fn forbidden(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();
     name.eq_ignore_ascii_case("node_modules") || name.eq_ignore_ascii_case(".git")
@@ -79,7 +77,8 @@ pub fn run(
     cwd: &Path,
     preferred: Option<&str>,
     revision: &str,
-    action: &Action,
+    offline: bool,
+    target: backend::Target<'_>,
     usage: &File,
 ) -> Result<ExitCode> {
     let checkout = discovery::checkout(cwd).context("isolate requires a Git checkout")?;
@@ -100,7 +99,7 @@ pub fn run(
     let start = root.join(cwd.strip_prefix(&checkout.root)?);
     ensure!(start.is_dir(), "working directory missing in {id}");
     let project = Project::find(&start, preferred)?;
-    let mut cmd = backend::isolated(home, &project, action)?;
+    let mut cmd = backend::isolated(home, &project, offline, target)?;
     eprintln!("jsl: isolated {id}");
     cmd.env("JSLOOM_COMMIT", id)
         .env("PWD", &project.package)
