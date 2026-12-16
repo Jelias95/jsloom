@@ -125,33 +125,53 @@ pub fn sync(
         }
     }
     let active = graph::validate(&data, &lock.packages)?;
-    let temp = super::publication::stage(root, db)?;
     eprintln!(
         "jsl: syncing {} with JSLoom ({} packages)",
         root.display(),
         active.len()
     );
+    let stage_packages = |stage: &Path| -> Result<super::hooks::Plan> {
+        let mut builds = store::materialize(
+            home,
+            root,
+            &lock.packages,
+            &active,
+            stage,
+            store::Options {
+                offline,
+                hardlink,
+                reuse: false,
+            },
+        )?;
+        builds.collect("", &data)?;
+        builds.authorize(action.builds(), hardlink, offline)?;
+        Ok(builds)
+    };
+    let check = || -> Result<()> {
+        ensure!(
+            project.stamp("", NAME)? == original,
+            "project changed during install; retry"
+        );
+        Ok(())
+    };
+    if !relock && action.builds().is_empty() {
+        return super::publication::prepare_modules(
+            root,
+            db,
+            |stage| {
+                stage_packages(stage)?;
+                Ok(())
+            },
+            check,
+            record,
+        );
+    }
+    let temp = super::publication::stage(root, db)?;
     let stage = temp.path();
-    let mut builds = store::materialize(
-        home,
-        root,
-        &lock.packages,
-        &active,
-        stage,
-        store::Options {
-            offline,
-            hardlink,
-            reuse: false,
-        },
-    )?;
-    builds.collect("", &data)?;
-    builds.authorize(action.builds(), hardlink, offline)?;
+    let builds = stage_packages(stage)?;
     builds.dependencies(home, node, root, stage, &lock.packages, &active)?;
     let mut files = Vec::new();
-    ensure!(
-        project.stamp("", NAME)? == original,
-        "project changed during install; retry"
-    );
+    check()?;
     if changed {
         fs::write(stage.join(MANIFEST), encode(&data)?)?;
         files.push(MANIFEST);

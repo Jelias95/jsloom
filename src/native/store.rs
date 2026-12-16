@@ -160,10 +160,13 @@ fn extract(file: File, dir: &Path) -> Result<Value> {
         remaining = remaining
             .checked_sub(entry.size())
             .context("oversized package")?;
-        fs::create_dir_all(target.parent().context("missing archive parent")?)?;
         let executable = entry.header().mode()? & 0o111 != 0;
         let mut output = match File::create_new(&target) {
             Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(target.parent().context("missing archive parent")?)?;
+                File::create_new(&target)?
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 #[cfg(unix)]
                 let previous = target.symlink_metadata()?.permissions().mode() & 0o111 != 0;

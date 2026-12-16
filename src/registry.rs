@@ -136,7 +136,8 @@ impl Registry {
             return Ok(Self { home, conn });
         }
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS projects (
+            "BEGIN IMMEDIATE;
+             CREATE TABLE IF NOT EXISTS projects (
                 root        TEXT PRIMARY KEY NOT NULL,
                 node        TEXT NOT NULL,
                 manager     TEXT NOT NULL,
@@ -154,7 +155,6 @@ impl Registry {
              CREATE TABLE IF NOT EXISTS publications (
                  root TEXT PRIMARY KEY, journal BLOB NOT NULL
              ) WITHOUT ROWID;
-             BEGIN IMMEDIATE;
              ALTER TABLE projects ADD COLUMN prepared TEXT;
              PRAGMA user_version = 3;
              COMMIT;",
