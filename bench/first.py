@@ -23,7 +23,10 @@ def benchmark(options, tmp):
     (seed / ".node-version").write_text(version)
     cache = tmp / "npm"
     env = dict(
-        os.environ, JSLOOM_HOME=str(tmp / "seed-home"), npm_config_cache=str(cache)
+        os.environ,
+        JSLOOM_HOME=str(tmp / "seed-home"),
+        npm_config_cache=str(cache),
+        YARN_CACHE_FOLDER=str(tmp / "empty-yarn"),
     )
     env.pop("JSLOOM_MANAGED_ONLY", None)
     subprocess.run(
