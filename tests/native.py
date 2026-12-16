@@ -283,6 +283,30 @@ class NativeTests(ProjectCase):
         self.assertFalse(self.modules.exists())
         self.assertEqual(list((self.home / "sessions").iterdir()), [])
 
+    def test_yarn_classic_cache_borrows_only_verified_archives(self):
+        tarball = self.fixture()
+        root = self.base / "yarn cache"
+        self.env["YARN_CACHE_FOLDER"] = str(root)
+        data = tarball.read_bytes()
+        slug = "npm-@sample-tool-1.2.3-" + hashlib.sha1(data).hexdigest() + "-integrity"
+        archive = root / "v6" / slug / "node_modules/@sample/tool/.yarn-tarball.tgz"
+        archive.parent.mkdir(parents=True)
+        tarball.rename(archive)
+        self.jsl("migrate")
+        self.jsl("sync", "--locked", "--offline")
+        self.assertEqual(
+            json.loads(self.jsl("exec", "hello", "verified").stdout), ["verified"]
+        )
+        self.assertEqual(archive.read_bytes(), data)
+        self.assertFalse(tarball.exists())
+        archive.write_bytes(b"broken")
+        self.assertIn(
+            "integrity mismatch",
+            self.jsl("sync", "--locked", "--offline", code=1).stderr,
+        )
+        self.assertEqual(archive.read_bytes(), b"broken")
+        self.assertEqual(json.loads(self.jsl("exec", "--no-sync", "hello").stdout), [])
+
     def test_scoped_directory_link_tracks_source_and_manifest_drift(self):
         target = self.base / "local lib"
         target.mkdir()

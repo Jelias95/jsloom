@@ -119,6 +119,19 @@ class ManagerCycle(ProjectCase):
                 files[str(rel)] = path.read_bytes()
         return files
 
+    def test_offline_native_install_from_yarn_with_punctuation(self):
+        if self.manager != "yarn":
+            self.skipTest("Yarn Classic cache")
+        self.manifest.write_text(
+            json.dumps({"private": True, "dependencies": {"ipaddr.js": "1.9.1"}})
+        )
+        self.command(self.app, "yarn", "install", "--ignore-scripts")
+        self.modules.rename(self.base / "original")
+        self.jsl("migrate")
+        self.jsl("sync", "--locked", "--offline")
+        result = self.jsl("node", "-p", "require('ipaddr.js').parse('::1').kind()")
+        self.assertEqual(result.stdout.strip(), "ipv6")
+
     def test_pnpm_peer_hosts_keep_their_identity(self):
         if self.manager != "pnpm":
             self.skipTest("pnpm snapshot format")

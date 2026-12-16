@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -45,7 +46,21 @@ impl Registry {
     }
 
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
-        fs::read(&self.files[name]).with_context(|| format!("reading registry metadata for {name}"))
+        let bytes = fs::read(&self.files[name])
+            .with_context(|| format!("reading registry metadata for {name}"))?;
+        if !bytes.starts_with(&[0x1f, 0x8b]) {
+            return Ok(bytes);
+        }
+        const MAX: u64 = 128 * 1024 * 1024;
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .take(MAX + 1)
+            .read_to_end(&mut decoded)?;
+        ensure!(
+            decoded.len() as u64 <= MAX,
+            "oversized registry metadata for {name}"
+        );
+        Ok(decoded)
     }
 }
 
@@ -58,5 +73,5 @@ pub(super) fn fetch(dir: &Path, names: &[&str]) -> Result<()> {
             name.replace('/', "%2f")
         ));
     }
-    super::super::download_batch(dir, urls.iter().map(String::as_str))
+    super::super::download_batch(dir, urls.iter().map(String::as_str), true)
 }

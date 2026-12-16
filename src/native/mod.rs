@@ -60,7 +60,6 @@ fn registry_client() -> Command {
         "--fail",
         "--silent",
         "--show-error",
-        "--compressed",
         "--globoff",
         "--max-time",
         "120",
@@ -72,9 +71,16 @@ fn registry_client() -> Command {
     command
 }
 
-fn download_batch<'a>(dir: &Path, urls: impl ExactSizeIterator<Item = &'a str>) -> Result<()> {
+fn download_batch<'a>(
+    dir: &Path,
+    urls: impl ExactSizeIterator<Item = &'a str>,
+    metadata: bool,
+) -> Result<()> {
     let mut command = registry_client();
     command.current_dir(dir);
+    if metadata {
+        command.args(["--header", "Accept-Encoding: gzip"]);
+    }
     if urls.len() > 1 {
         command.args(["--parallel", "--parallel-max", "48", "--fail-early"]);
     }
