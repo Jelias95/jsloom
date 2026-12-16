@@ -54,6 +54,8 @@ def cycle(binary, base, system):
     source = app / "package-lock.json"
     original = (manifest.read_bytes(), source.read_bytes())
     assert "checked" in jsl("run", "--no-sync", "check", "two words").splitlines()
+    assert jsl("run", "--direct", "--no-sync", "check", "two words") == "checked"
+    assert json.loads(jsl("prepare", "--dry-run", "--json"))["packages"] == 3
     (base / "tool home/cache/npm").rename(base / "original npm cache")
     assert json.loads(jsl("migrate", "--verify", "--json"))["verified"]
     modules = app / "node_modules"
@@ -61,6 +63,7 @@ def cycle(binary, base, system):
     jsl("sync", "--locked", "--offline")
     assert jsl("exec", "--no-sync", "semver", "v1.2.3") == "1.2.3"
     assert "checked" in jsl("run", "--no-sync", "check", "two words").splitlines()
+    assert jsl("run", "--direct", "check", "two words") == "checked"
     for state in ("prepared", "current"):
         assert json.loads(jsl("prepare", "--offline", "--json"))["state"] == state
     assert json.loads(jsl("doctor", "--json"))["status"] == "ready"

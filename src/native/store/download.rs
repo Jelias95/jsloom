@@ -1,7 +1,8 @@
+mod yarn;
 use super::{Artifact, Options, Packages, graph, source};
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     env,
     fs::{self, File},
     path::{Path, PathBuf},
@@ -14,6 +15,7 @@ pub(super) struct Store<'a> {
     packages: &'a Packages,
     active: &'a BTreeSet<&'a str>,
     npm: Vec<PathBuf>,
+    yarn: OnceLock<HashMap<&'a str, PathBuf>>,
     downloads: OnceLock<Result<(), String>>,
 }
 
@@ -50,6 +52,7 @@ impl<'a> Store<'a> {
             packages,
             active,
             npm,
+            yarn: OnceLock::new(),
             downloads: OnceLock::new(),
         }
     }
@@ -74,6 +77,12 @@ impl<'a> Store<'a> {
             if path.symlink_metadata().is_ok_and(|m| m.is_file()) {
                 return Ok((path, true));
             }
+        }
+        let yarn = self
+            .yarn
+            .get_or_init(|| yarn::archives(self.packages, self.active));
+        if let Some(path) = yarn.get(artifact.url) {
+            return Ok((path.clone(), true));
         }
         Ok((dest, false))
     }
@@ -159,18 +168,11 @@ struct Transfer<'a> {
 
 fn transfer(home: &Path, batch: &[Transfer<'_>]) -> Result<()> {
     let stage = tempfile::tempdir_in(home.join("store"))?;
-    let mut cmd = crate::native::registry_client();
-    cmd.current_dir(stage.path());
-    if batch.len() > 1 {
-        cmd.args(["--parallel", "--parallel-max", "48", "--fail-early"]);
-    }
-    for (i, job) in batch.iter().enumerate() {
-        cmd.arg("--output").arg(i.to_string()).arg(job.artifact.url);
-    }
-    let status = cmd
-        .status()
-        .context("running curl for registry downloads")?;
-    ensure!(status.success(), "registry download failed ({status})");
+    crate::native::download_batch(
+        stage.path(),
+        batch.iter().map(|job| job.artifact.url),
+        false,
+    )?;
     for (i, job) in batch.iter().enumerate() {
         let file = tempfile::TempPath::try_from_path(stage.path().join(i.to_string()))?;
         job.artifact.verified(File::open(&file)?)?;

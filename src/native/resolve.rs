@@ -1,43 +1,47 @@
-use super::{Packages, fetch, graph};
+mod metadata;
+use super::{Packages, graph};
 use anyhow::{Context, Result, ensure};
+use metadata::Registry;
 use node_semver::Version;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    fs,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     process::ExitCode,
 };
 
-fn metadata(name: &str) -> Result<Value> {
-    ensure!(graph::valid_name(name), "invalid registry name");
-    let file = tempfile::NamedTempFile::new()?;
-    fetch(
-        &format!("https://registry.npmjs.org/{}", name.replace('/', "%2f")),
-        file.path(),
-    )?;
-    Ok(serde_json::from_slice(&fs::read(file.path())?)?)
+#[derive(serde::Deserialize)]
+struct Metadata<'a> {
+    #[serde(borrow)]
+    versions: BTreeMap<&'a str, &'a serde_json::value::RawValue>,
 }
 
 type Peers = BTreeMap<String, BTreeSet<String>>;
 
-fn select(name: &str, constraints: &[node_semver::Range], data: &Value) -> Result<Value> {
-    let versions = data["versions"]
-        .as_object()
-        .context("missing registry versions")?;
-    let version = versions
+fn select(name: &str, constraints: &[node_semver::Range], data: &Metadata<'_>) -> Result<Value> {
+    let version = data
+        .versions
         .keys()
         .filter_map(|s| Version::parse(s).ok())
         .filter(|v| !v.is_prerelease() && constraints.iter().all(|range| range.satisfies(v)))
         .max()
         .context("no common stable version")?
         .to_string();
-    let info = &data["versions"][&version];
+    let raw = data
+        .versions
+        .get(version.as_str())
+        .context("missing selected version")?;
+    let mut info: Value = serde_json::from_str(raw.get())?;
     ensure!(
         info["name"] == name && info["version"] == version,
         "registry identity mismatch for {name}"
     );
-    let mut record = json!({"version":version,"resolved":info["dist"]["tarball"],"integrity":info["dist"]["integrity"]});
+    let dist = info
+        .get("dist")
+        .and_then(Value::as_object)
+        .context("missing distribution metadata")?;
+    let mut record =
+        json!({"version":version,"resolved":dist.get("tarball"),"integrity":dist.get("integrity")});
     for field in [
         "dependencies",
         "optionalDependencies",
@@ -50,37 +54,67 @@ fn select(name: &str, constraints: &[node_semver::Range], data: &Value) -> Resul
         "hasInstallScript",
         "bin",
     ] {
-        if let Some(value) = info.get(field) {
-            record[field] = value.clone();
+        if let Some(value) = info.get_mut(field) {
+            record[field] = value.take();
         }
     }
     Ok(record)
+}
+
+struct Edge<'a> {
+    path: &'a str,
+    name: &'a str,
+    spec: &'a str,
+    key: String,
+    record: Value,
 }
 
 pub fn tree<F>(manifest: &Value, mut resolve: F) -> Result<Packages>
 where
     F: FnMut(&str, &str, &str) -> Result<Value>,
 {
-    let mut packages = Packages::from([(String::new(), graph::root_record(manifest)?)]);
-    let mut queue = VecDeque::from([String::new()]);
-    while let Some(path) = queue.pop_front() {
-        let record = &packages[&path];
-        let mut additions = Vec::new();
-        for (name, spec) in graph::dependencies(record, path.is_empty())? {
-            if let Some((_, existing)) = graph::lookup(&packages, &path, name)
-                && graph::matches(name, spec, existing)?
-            {
-                continue;
-            }
-            let key = graph::child(&path, name);
-            ensure!(
-                key.len() < 4096 && packages.len() + additions.len() < 50000,
-                "excessive dependency graph"
-            );
-            additions.push((key, resolve(&path, name, spec)?));
+    walk(manifest, |edges| {
+        for edge in edges {
+            edge.record = resolve(edge.path, edge.name, edge.spec)?;
         }
+        Ok(())
+    })
+}
+
+fn walk(
+    manifest: &Value,
+    mut resolve: impl FnMut(&mut [Edge<'_>]) -> Result<()>,
+) -> Result<Packages> {
+    let mut packages = Packages::from([(String::new(), graph::root_record(manifest)?)]);
+    let mut frontier = vec![String::new()];
+    while !frontier.is_empty() {
+        let mut edges = Vec::new();
+        for path in &frontier {
+            for (name, spec) in graph::dependencies(&packages[path], path.is_empty())? {
+                if let Some((_, existing)) = graph::lookup(&packages, path, name)
+                    && graph::matches(name, spec, existing)?
+                {
+                    continue;
+                }
+                let key = graph::child(path, name);
+                ensure!(
+                    key.len() < 4096 && packages.len() + edges.len() < 50000,
+                    "excessive dependency graph"
+                );
+                edges.push(Edge {
+                    path,
+                    name,
+                    spec,
+                    key,
+                    record: Value::Null,
+                });
+            }
+        }
+        resolve(&mut edges)?;
+        let additions: Vec<_> = edges.into_iter().map(|e| (e.key, e.record)).collect();
+        frontier.clear();
         for (key, record) in additions {
-            queue.push_back(key.clone());
+            frontier.push(key.clone());
             packages.insert(key, record);
         }
     }
@@ -132,9 +166,9 @@ pub(super) fn solve(
     dir: &Path,
     manifest: &Value,
     previous: &Packages,
-    mut fetch: impl FnMut(&str) -> Result<Value>,
+    mut fetch: impl FnMut(&Path, &[&str]) -> Result<()>,
 ) -> Result<Packages> {
-    let mut registry = BTreeMap::new();
+    let mut registry = Registry::default();
     let root = graph::root_record(manifest)?;
     let direct = graph::dependencies(&root, true)?;
     let mut peers = Peers::new();
@@ -148,52 +182,61 @@ pub(super) fn solve(
         for name in peers.keys().filter(|n| !direct.contains_key(n.as_str())) {
             effective["dependencies"][name] = "*".into();
         }
-        let mut packages = tree(&effective, |path, name, spec| {
-            if spec.starts_with("file:") {
-                ensure!(
-                    path.is_empty(),
-                    "transitive file: dependencies are not allowed"
-                );
-                return super::local::record(dir, name, spec);
-            }
-            let (real, range) = graph::request(name, spec)?;
-            let mut constraints = vec![graph::range(range)?];
-            if path.is_empty()
-                && let Some(ranges) = peers.get(name)
-            {
-                for peer in ranges {
-                    constraints.push(graph::range(peer)?);
+        let mut packages = walk(&effective, |edges| {
+            let mut pending = BTreeMap::<_, Vec<_>>::new();
+            for edge in edges {
+                let (path, name, spec) = (edge.path, edge.name, edge.spec);
+                if spec.starts_with("file:") {
+                    ensure!(
+                        path.is_empty(),
+                        "transitive file: dependencies are not allowed"
+                    );
+                    edge.record = super::local::record(dir, name, spec)?;
+                    continue;
                 }
-            }
-            if let Some((_, locked)) = graph::lookup(previous, path, name)
-                && locked["link"] != true
-                && locked["name"].as_str().unwrap_or(name) == real
-            {
-                let version = Version::parse(graph::version(locked)?)?;
-                if constraints.iter().all(|r| r.satisfies(&version)) {
-                    return Ok(locked.clone());
+                let (real, range) = graph::request(name, spec)?;
+                let mut constraints = vec![graph::range(range)?];
+                if path.is_empty()
+                    && let Some(ranges) = peers.get(name)
+                {
+                    for peer in ranges {
+                        constraints.push(graph::range(peer)?);
+                    }
                 }
+                if let Some((_, locked)) = graph::lookup(previous, path, name)
+                    && locked["link"] != true
+                    && locked["name"].as_str().unwrap_or(name) == real
+                {
+                    let version = Version::parse(graph::version(locked)?)?;
+                    if constraints.iter().all(|r| r.satisfies(&version)) {
+                        edge.record = locked.clone();
+                        continue;
+                    }
+                }
+                pending.entry(real).or_default().push((edge, constraints));
             }
-            let ranges = peers.get(name).filter(|_| path.is_empty());
-            let key = (name.to_owned(), spec.to_owned(), ranges.cloned());
-            let record = match registry.entry(key) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let mut selected =
-                        select(real, &constraints, &fetch(real)?).with_context(|| {
-                            let requested = std::iter::once(spec)
-                                .chain(ranges.into_iter().flatten().map(String::as_str))
-                                .collect::<Vec<_>>()
-                                .join(" and ");
-                            format!("resolving {name} for {requested}")
-                        })?;
+            registry.load(pending.keys().copied(), &mut fetch)?;
+            for (real, requests) in pending {
+                let bytes = registry.read(real)?;
+                let data: Metadata<'_> = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("invalid metadata for {real}"))?;
+                for (edge, constraints) in requests {
+                    let (name, spec) = (edge.name, edge.spec);
+                    let mut selected = select(real, &constraints, &data).with_context(|| {
+                        let ranges = peers.get(name).filter(|_| edge.path.is_empty());
+                        let requested = std::iter::once(spec)
+                            .chain(ranges.into_iter().flatten().map(String::as_str))
+                            .collect::<Vec<_>>()
+                            .join(" and ");
+                        format!("resolving {name} for {requested}")
+                    })?;
                     if real != name {
                         selected["name"] = real.into();
                     }
-                    entry.insert(selected)
+                    edge.record = selected;
                 }
-            };
-            Ok(record.clone())
+            }
+            Ok(())
         })?;
         // Auto-installed peers must not become explicit manifest dependencies.
         packages.insert(String::new(), root.clone());
@@ -206,12 +249,13 @@ pub(super) fn solve(
 }
 
 pub fn update(dir: &Path, manifest: &Value, previous: &Packages) -> Result<Packages> {
-    solve(dir, manifest, previous, metadata)
+    solve(dir, manifest, previous, metadata::fetch)
 }
 
 pub fn outdated(root: &Path) -> Result<ExitCode> {
     let lock = super::load(root)?;
     let mut status = ExitCode::SUCCESS;
+    let mut checks = Vec::new();
     for name in graph::dependencies(&lock.packages[""], true)?.keys() {
         let Some((_, record)) = graph::lookup(&lock.packages, "", name) else {
             continue;
@@ -220,11 +264,24 @@ pub fn outdated(root: &Path) -> Result<ExitCode> {
             continue;
         }
         let current = graph::version(record)?;
-        let data = metadata(record["name"].as_str().unwrap_or(name))?;
-        let latest = data["dist-tags"]["latest"]
-            .as_str()
-            .context("missing latest tag")?;
-        if Version::parse(latest)? > Version::parse(current)? {
+        checks.push((*name, current, record["name"].as_str().unwrap_or(name)));
+    }
+    let mut registry = Registry::default();
+    registry.load(checks.iter().map(|&(_, _, real)| real), metadata::fetch)?;
+    #[derive(serde::Deserialize)]
+    struct Tags {
+        #[serde(rename = "dist-tags")]
+        tags: Latest,
+    }
+    #[derive(serde::Deserialize)]
+    struct Latest {
+        latest: String,
+    }
+    for (name, current, real) in checks {
+        let latest = serde_json::from_slice::<Tags>(&registry.read(real)?)?
+            .tags
+            .latest;
+        if Version::parse(&latest)? > Version::parse(current)? {
             println!("{name} {current} -> {latest}");
             status = ExitCode::FAILURE;
         }

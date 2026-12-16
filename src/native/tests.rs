@@ -214,20 +214,22 @@ fn compatible_peers_share_the_highest_common_host_and_reuse_the_lock() -> Result
         previous.insert(graph::child("", name), plugin);
     }
     let mut fetches = 0;
-    let solved = resolve::solve(Path::new("."), &manifest, &previous, |name| {
-        fetches += 1;
+    let solved = resolve::solve(Path::new("."), &manifest, &previous, |dir, names| {
+        fetches += names.len();
+        let name = names[0];
         let mut versions = json!({});
         for version in ["1.0.0", "2.1.0", "2.0.0", "3.0.0"] {
             let locked = package(name, version);
             versions[version] = json!({"name":name,"version":version,"dist":{"tarball":locked["resolved"],"integrity":locked["integrity"]}});
         }
-        Ok(json!({"versions":versions}))
+        fs::write(dir.join("0"), encode(&json!({"versions":versions}))?)?;
+        Ok(())
     })?;
     assert_eq!(solved["node_modules/host"]["version"], "2.1.0");
     assert_eq!(fetches, 1);
     assert_eq!(solved[""], manifest);
     assert!(graph::validate(&manifest, &solved)?.contains("node_modules/host"));
-    let replay = resolve::solve(Path::new("."), &manifest, &solved, |_| {
+    let replay = resolve::solve(Path::new("."), &manifest, &solved, |_, _| {
         anyhow::bail!("unexpected registry request")
     })?;
     assert_eq!(encode(&replay)?, encode(&solved)?);

@@ -66,6 +66,18 @@ jsl doctor                    # Check the recorded install against current input
 
 The first run can download tools and packages. Later runs check the installation and hash the manifests, lockfiles, selected configuration and tool versions. `jsl sync` forces a fresh install attempt. **Installs and scripts can execute code, use credentials and change files.** JSLoom is not a sandbox.
 
+### Faster without migrating
+
+```sh
+jsl prepare --dry-run --json        # Check the lock locally; doesn't install or run anything
+jsl run --prepare --direct test     # Prepare a supported checkout and run test
+jsl run --direct --no-sync test     # Repeat without allowing another install
+```
+
+The flags solve different problems. **`--prepare`** on `run` or `exec` uses [the locked installer](#prepare-a-worktree-without-migrating) instead of your manager's installer. **`--direct`** on `run` or `isolate` avoids starting a manager for plain commands such as `node test.cjs` or `tsc --noEmit`. It doesn't change how dependencies are installed. Put flags before the script name.
+
+Direct execution preserves the package directory, workspace binary search path, forwarded arguments, exit status, `INIT_CWD`, `npm_package_json` and `npm_lifecycle_event`/`npm_lifecycle_script`. It doesn't reproduce every manager-specific environment variable or plugin. Scripts with shell syntax, quotes, pre/post hooks, Plug'n'Play or a Bun-only runtime keep their usual runner. Use plain `jsl run test` for exact manager behavior.
+
 ### Which mode should I use?
 
 | | Existing package manager | JSLoom native |
@@ -109,7 +121,7 @@ jsl -C ../feature doctor --json && jsl -C ../feature run --no-sync test
 
 1. Inspect `info --json`. Confirm `root`, `package`, `checkout.branch` and `scripts`. A detached HEAD has a null branch. Outside Git, `checkout` can be null.
 2. If `doctor --json` exits zero with `status: "ready"`, **skip sync** and go to step 4. For `not synced`, `missing dependencies` or `inputs changed`, continue to step 3. For `interrupted`, see [recovery](#troubleshooting). Stop on unexpected errors or missing JSON.
-3. Only sync if authorized to install. With `manager: "jsloom"`, use `jsl sync --locked` and stop if it requests new build permissions or a lock update. Other managers use `jsl sync`: check permission to run lifecycle scripts and potentially rewrite lockfiles first. If in doubt, report the status and stop. Rerun `doctor` before continuing.
+3. Only install if authorized. For a standalone development checkout, `jsl prepare --dry-run --json` checks local compatibility. If compatible, `jsl prepare --json` installs without running install hooks or migrating. Otherwise use `jsl sync --locked` for native locks, or `jsl sync` for the original manager **only** if lifecycle scripts and possible lockfile edits are authorized. Stop on new build permissions or unexpected errors. Rerun `doctor` before continuing.
 4. Use `run --no-sync` or `exec --no-sync` for the actual task. They refuse provisioning or a stale install. They **do not** prevent the launched code from writing files or accessing the network. The launched program's exit status is returned.
 
 `jsl worktrees --json` lists projects from the same Git repository, including linked worktrees outside the current directory. It doesn't list empty checkouts. `jsl scan ~/repos --depth 6 --json` discovers projects across repositories. Both return arrays. `jsl list --cached --json` is inventory only, not proof of readiness. Use `jsl doctor --all --json` for recorded installations.
@@ -123,6 +135,8 @@ jsl -C ../feature prepare --json
 jsl -C ../feature run --no-sync test
 jsl -C ../second prepare --offline   # Same store, no downloads
 ```
+
+`prepare --dry-run --json` reports `state: "compatible"` and the active package count, or `"blocked"` with a `reason` and nonzero exit status. This checks the local manifest, lock, known build requirements and tree ownership, not tool availability, archive contents or cache completeness. A later install can still refuse an archive. Treat missing JSON as an error.
 
 `prepare` uses JSLoom's installer for a full development install from an existing [supported lock](#migrate-an-existing-project). It leaves the original manifest and lock alone, adds no tracked files and keeps the project's script runner. Unlike `sync`, this builds a Node-compatible layout, not necessarily your manager's exact layout. Use `sync` for workspaces, local links, custom configuration, production installs or dependencies requiring install hooks. `prepare` refuses unsupported inputs instead of silently switching installers.
 
@@ -149,6 +163,8 @@ jsl isolate --ref HEAD~1 test -- --watch
 JSLoom prefers a matching managed Node, then checks fnm, nvm and system installations. It never searches `PATH` for a Node shim. On Unix it reads release headers and bundled npm metadata. On Windows it probes complete installations under fnm, nvm-windows and `Program Files` by running their `node.exe` directly and caches the version. Set `JSLOOM_MANAGED_ONLY=1` to disable borrowing. Borrowed installs aren't copied or collected. Downloads are checked against the official SHA-256 manifest over HTTPS.
 
 **Manager:** `jsloom.lock` selects native mode. Otherwise JSLoom reads `packageManager` and the manager lockfile. Conflicting signals stop the command. `--manager` is for unpinned projects. Without a signal, existing projects use bundled npm. Unpinned pnpm uses 10, Bun uses 1, and Yarn uses 1 or 4 based on configuration. Manager pins must be numeric, not URLs. Deno is install-only.
+
+If the selected Node already bundles the exact pinned npm version, JSLoom uses it directly. A checksum pin still requires separate verification.
 
 For Bun projects, `prepare`, `isolate`, `sync`, `run` and `exec` can reuse a compatible Bun from `$BUN_INSTALL/bin` or `~/.bun/bin` without provisioning Node. Explicit Node requirements are still honored. Checksum pins and `JSLOOM_MANAGED_ONLY=1` use managed tooling.
 
@@ -201,6 +217,8 @@ jsl doctor
 
 Import supports npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, Yarn Classic v1 registry locks with strong integrity hashes, and Bun text locks v1/v2 including nested registry packages. Bun aliases are not supported. Keep modern Yarn, binary Bun locks, workspace graphs, private registries, patches, Git dependencies, local tarballs, `prepare` and implicit `binding.gyp` builds on their original manager.
 
+For pnpm, plain and peer-qualified snapshots are supported when each package version has one unambiguous context and the same peer hosts are visible from Node. This includes optional peers and locked, automatically installed root hosts. Conflicting versions, missing hosts and multiple contexts for one package version are rejected. Keep those projects on pnpm. Export to pnpm still refuses peer graphs.
+
 ### Approve install scripts
 
 If a sync stops with `install scripts blocked`, review the listed code before approving it:
@@ -243,9 +261,9 @@ Export writes a lockfile, not the manifest or dependencies. It never overwrites 
 
 By default, data lives in `$XDG_DATA_HOME/jsloom` or `~/.local/share/jsloom` on Unix and `%LOCALAPPDATA%\jsloom` on Windows. Override it with an absolute `JSLOOM_HOME`. Runtimes, managers, caches, registry and leases are shared by commands using that home. Each checkout has its own installed tree.
 
-Native installs and `prepare` look for tarballs in JSLoom's store, its npm cache, then your existing npm cache (`~/.npm` on Unix or `%LOCALAPPDATA%\npm-cache` on Windows). Set an absolute `npm_config_cache` to choose a different npm cache. JSLoom reads it without modifying it, checks each tarball against the lock's SHA-512 or SHA-256 digest, and never collects it. `JSLOOM_MANAGED_ONLY=1` disables this external lookup as well as runtime borrowing. A digest mismatch stops installation.
+Native installs and `prepare` look for tarballs in JSLoom's store, its npm cache, your npm cache and Yarn Classic's v6 cache. Set an absolute `npm_config_cache` or `YARN_CACHE_FOLDER` to override the default cache roots. JSLoom reads external archives without modifying them, verifies each against the lock's SHA-512 or SHA-256 digest and never collects them. A digest mismatch stops installation. `JSLOOM_MANAGED_ONLY=1` disables external cache and runtime borrowing. Expanded pnpm and Bun stores aren't a substitute for verifiable archive bytes.
 
-Missing tarballs download in bounded batches using `curl` 7.66+ and share connections where supported. `--offline` never starts an archive download. Up to eight staging workers create private files using copy-on-write where supported. These optimizations don't replace a package manager's own installer when `sync` runs in compatibility mode.
+Missing tarballs download in bounded batches using `curl` 7.66+. Native resolution fetches independent packages together and downloads each name's metadata once per command, even for aliases and different version ranges. Up to eight staging workers create private files using copy-on-write where supported. These optimizations don't replace a package manager's own installer when `sync` runs in compatibility mode.
 
 The SQLite registry keeps its write-ahead log between commands so every short-lived client doesn't need to checkpoint it. Don't delete `registry.db-wal` or copy only `registry.db` for a backup. Use SQLite's `.backup` command for a consistent registry snapshot.
 
@@ -302,7 +320,8 @@ python3 -B tests/native.py
 python3 tests/model.py
 uv run --no-project --with z3-solver==4.15.4.0 python tests/proofs.py
 for pm in npm pnpm yarn bun; do python3 -B tests/managers.py "$pm" || exit 1; done
-python3 bench/launch.py --binary "$JSLOOM_BIN" --projects 100 --runs 21
+python3 bench/launch.py --binary "$JSLOOM_BIN" --projects 100 --runs 21 --check
+python3 -B bench/resolve.py --binary "$JSLOOM_BIN" --baseline /path/to/older/jsl express@4.21.2
 ```
 
 Integration tests need Git, Python 3 and a real Node distribution with npm. The [migration matrix](tests/managers.py) additionally needs network access and the selected tools on `PATH`; see the [CI workflow](.github/workflows/ci.yml) for versions.
@@ -311,7 +330,9 @@ Integration tests need Git, Python 3 and a real Node distribution with npm. The 
 
 For the same targeted mutation check as CI, install [cargo-mutants](https://github.com/sourcefrog/cargo-mutants) 27.1.0 and run `bash tests/mutations.sh` on Linux. It changes one decision at a time in dependency lookup, platform selection, name validation and Bun lock import, then runs the Rust tests. Inspect surviving changes in `mutants.out/` and add a behavioral assertion or simplify redundant code. The gate covers these decisions, not every branch in the CLI.
 
-`bench/launch.py` reports warm launch median and p95. For installation comparisons, run `python3 -B bench/prepare.py /path/to/bun-project --binary "$JSLOOM_BIN" --runs 11` with Bun and GNU time installed. It copies only `package.json` and `bun.lock` into temporary directories, warms isolated caches, then reports median fresh and already-prepared times and peak RSS from separate fresh runs. Use a standalone supported graph. Both benchmarks accept `--baseline /path/to/older/jsl` for interleaved comparisons.
+`bench/launch.py` reports warm launch median and p95. Linux x64 release CI checks the median direct runner against Node and npm on the same runner. `bench/resolve.py` measures a native `add` in fresh homes with empty caches and rejects comparisons if the lock bytes differ. Use exact package versions; network latency is included.
+
+For installation comparisons, run `python3 -B bench/prepare.py /path/to/bun-project --binary "$JSLOOM_BIN" --runs 11` with Bun and GNU time installed. It copies only `package.json` and `bun.lock` into temporary directories, warms isolated caches, then reports median fresh and already-prepared times and peak RSS from separate fresh runs. Use a standalone supported graph. These benchmarks accept `--baseline /path/to/older/jsl` for interleaved comparisons.
 
 For first-install timings, run `python3 -B bench/first.py /path/to/npm-project --binary "$JSLOOM_BIN" --baseline /path/to/older/jsl`. Use a supported standalone `package-lock.json` and an installed Node with npm. It runs `npm ci --ignore-scripts` in a temporary copy, then compares native `sync --locked` and adaptive `prepare` with an empty or populated npm cache. Each sample gets a new checkout and JSLoom home; results are median milliseconds including network time.
 

@@ -72,6 +72,42 @@ class NativeTests(ProjectCase):
         self.manifest.write_text(json.dumps({**root, "scripts": {"test": "hello"}}))
         return cached
 
+    def test_prepare_preview_without_tools_archives_or_writes(self):
+        self.fixture().unlink()
+        self.env["JSLOOM_MANAGED_ONLY"] = "1"
+        preview = ("prepare", "--dry-run", "--json")
+        result = json.loads(self.jsl(*preview).stdout)
+        self.assertEqual((result["state"], result["packages"]), ("compatible", 1))
+        self.assertFalse((self.home / "runtimes").exists())
+        self.assertFalse(self.modules.exists())
+        self.jsl("doctor", code=1)
+        data = json.loads(self.manifest.read_text())
+        data["scripts"]["install"] = "touch ran"
+        self.manifest.write_text(json.dumps(data))
+        blocked = json.loads(self.jsl(*preview, code=1).stdout)
+        self.assertEqual(blocked["state"], "blocked")
+        self.assertIn("install scripts", blocked["reason"])
+        self.assertFalse((self.app / "ran").exists())
+        self.assertFalse(self.lock.exists())
+
+    def test_prepare_and_launch_never_falls_back_to_install_scripts(self):
+        self.fixture()
+        args = ["two words", "$(echo hi)"]
+        run = self.jsl("run", "--prepare", "--direct", "test", *args)
+        self.assertEqual(json.loads(run.stdout), args)
+        original = self.modules.stat().st_ino
+        self.assertEqual(
+            json.loads(self.jsl("exec", "--prepare", "hello", "x").stdout), ["x"]
+        )
+        self.assertEqual(self.modules.stat().st_ino, original)
+        self.assertFalse(self.lock.exists())
+        data = json.loads(self.manifest.read_text())
+        data["scripts"]["install"] = "touch ran"
+        self.manifest.write_text(json.dumps(data))
+        self.jsl("run", "--prepare", "--direct", "test", code=1)
+        self.assertFalse((self.app / "ran").exists())
+        self.assertEqual(self.modules.stat().st_ino, original)
+
     def test_cold_checkouts_share_only_trusted_inodes_across_lock_formats(self):
         self.fixture(extra={f"lib/{i}": str(i) for i in range(150)})
         self.jsl("migrate")
@@ -246,6 +282,30 @@ class NativeTests(ProjectCase):
         self.assertFalse((self.app / "result").exists())
         self.assertFalse(self.modules.exists())
         self.assertEqual(list((self.home / "sessions").iterdir()), [])
+
+    def test_yarn_classic_cache_borrows_only_verified_archives(self):
+        tarball = self.fixture()
+        root = self.base / "yarn cache"
+        self.env["YARN_CACHE_FOLDER"] = str(root)
+        data = tarball.read_bytes()
+        slug = "npm-@sample-tool-1.2.3-" + hashlib.sha1(data).hexdigest() + "-integrity"
+        archive = root / "v6" / slug / "node_modules/@sample/tool/.yarn-tarball.tgz"
+        archive.parent.mkdir(parents=True)
+        tarball.rename(archive)
+        self.jsl("migrate")
+        self.jsl("sync", "--locked", "--offline")
+        self.assertEqual(
+            json.loads(self.jsl("exec", "hello", "verified").stdout), ["verified"]
+        )
+        self.assertEqual(archive.read_bytes(), data)
+        self.assertFalse(tarball.exists())
+        archive.write_bytes(b"broken")
+        self.assertIn(
+            "integrity mismatch",
+            self.jsl("sync", "--locked", "--offline", code=1).stderr,
+        )
+        self.assertEqual(archive.read_bytes(), b"broken")
+        self.assertEqual(json.loads(self.jsl("exec", "--no-sync", "hello").stdout), [])
 
     def test_scoped_directory_link_tracks_source_and_manifest_drift(self):
         target = self.base / "local lib"

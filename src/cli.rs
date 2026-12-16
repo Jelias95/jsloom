@@ -43,6 +43,9 @@ pub enum Action {
     },
     /// Prepare a locked checkout from verified packages without migrating or running hooks.
     Prepare {
+        /// Check local lock and manifest compatibility without installing or fetching.
+        #[arg(long, conflicts_with_all = ["offline", "hardlink"])]
+        dry_run: bool,
         /// Require installed tools and cached packages.
         #[arg(long)]
         offline: bool,
@@ -59,6 +62,9 @@ pub enum Action {
         /// Require installed tools and cached packages (does not restrict the script).
         #[arg(long)]
         offline: bool,
+        /// Prefer direct Node and local binary launches for simple scripts.
+        #[arg(long)]
+        direct: bool,
         script: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
@@ -119,6 +125,12 @@ pub enum Action {
         /// Require an existing runtime, manager and up-to-date install.
         #[arg(long)]
         no_sync: bool,
+        /// Prepare from the lock without install hooks or migration, then launch.
+        #[arg(long, requires = "script", conflicts_with = "no_sync")]
+        prepare: bool,
+        /// Prefer direct Node and local binary launches; complex scripts keep their runner.
+        #[arg(long, requires = "script")]
+        direct: bool,
         script: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
@@ -128,6 +140,9 @@ pub enum Action {
         /// Require an existing runtime, manager and up-to-date install.
         #[arg(long)]
         no_sync: bool,
+        /// Prepare from the lock without install hooks or migration, then launch.
+        #[arg(long, conflicts_with = "no_sync")]
+        prepare: bool,
         binary: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
