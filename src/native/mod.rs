@@ -60,6 +60,7 @@ fn registry_client() -> Command {
         "--fail",
         "--silent",
         "--show-error",
+        "--compressed",
         "--globoff",
         "--max-time",
         "120",
@@ -71,17 +72,23 @@ fn registry_client() -> Command {
     command
 }
 
-fn fetch(url: &str, dest: &Path) -> Result<()> {
-    ensure!(
-        url.starts_with("https://registry.npmjs.org/"),
-        "unsupported registry"
-    );
-    let status = registry_client()
-        .arg("--output")
-        .arg(dest)
-        .arg(url)
-        .status()?;
-    ensure!(status.success(), "failed to fetch {url}");
+fn download_batch<'a>(dir: &Path, urls: impl ExactSizeIterator<Item = &'a str>) -> Result<()> {
+    let mut command = registry_client();
+    command.current_dir(dir);
+    if urls.len() > 1 {
+        command.args(["--parallel", "--parallel-max", "48", "--fail-early"]);
+    }
+    for (i, url) in urls.enumerate() {
+        ensure!(
+            url.starts_with("https://registry.npmjs.org/"),
+            "unsupported registry"
+        );
+        command.arg("--output").arg(i.to_string()).arg(url);
+    }
+    let status = command
+        .status()
+        .context("running curl for registry downloads")?;
+    ensure!(status.success(), "registry download failed ({status})");
     Ok(())
 }
 
