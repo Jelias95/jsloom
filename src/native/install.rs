@@ -1,21 +1,24 @@
 use super::{LOCK, MANIFEST, NAME, encode, graph, manifest, read_lock, resolve, store};
-use crate::{cli::Action, project::Project, registry::Registry};
+use crate::{
+    project::{Edit, Install, Project},
+    registry::Registry,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{fs, path::Path};
 
-fn edit(root: &Path, data: &mut Value, action: &Action) -> Result<bool> {
-    let (items, section) = match action {
-        Action::Add { dev, packages, .. } => (
-            packages,
-            Some(if *dev {
-                "devDependencies"
-            } else {
-                "dependencies"
-            }),
-        ),
-        Action::Remove { packages, .. } => (packages, None),
-        _ => return Ok(false),
+fn dependency_group(dev: bool) -> &'static str {
+    if dev {
+        "devDependencies"
+    } else {
+        "dependencies"
+    }
+}
+
+fn edit(root: &Path, data: &mut Value, edit: Edit<'_>) -> Result<()> {
+    let (items, section) = match edit {
+        Edit::Add { dev, packages } => (packages, Some(dependency_group(dev))),
+        Edit::Remove(packages) => (packages, None),
     };
     for item in items {
         let local;
@@ -50,14 +53,14 @@ fn edit(root: &Path, data: &mut Value, action: &Action) -> Result<bool> {
             ensure!(removed && name == item, "no direct dependency {item:?}");
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 pub fn sync(
     home: &Path,
     node: &crate::node::Node,
     project: &Project,
-    action: &Action,
+    options: Install<'_>,
     db: &Registry,
     record: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
@@ -67,18 +70,20 @@ pub fn sync(
     let mut lock = read_lock(root)?;
     let previous = lock.packages.get("").context("missing root record")?;
     graph::dependencies(&data, true)?;
-    let changed = edit(root, &mut data, action)?;
+    if let Some(change) = options.edit {
+        edit(root, &mut data, change)?;
+    }
+    let changed = options.edit.is_some();
     let resolve = changed || !graph::same_inputs(&data, previous);
     let mut relock = resolve;
-    let (locked, offline, hardlink) = match action {
-        Action::Sync {
-            locked,
-            offline,
-            hardlink,
-            ..
-        } => (*locked || *offline, *offline, *hardlink),
-        _ => (false, false, false),
-    };
+    let Install {
+        locked,
+        offline,
+        hardlink,
+        allow_build,
+        ..
+    } = options;
+    let locked = locked || offline;
     ensure!(
         !locked || !resolve,
         "jsloom.lock is stale; run jsl sync without --locked to update"
@@ -86,12 +91,8 @@ pub fn sync(
     if resolve {
         graph::validate(previous, &lock.packages)?;
         lock.packages = resolve::update(root, &data, &lock.packages)?;
-        if let Action::Add { packages, dev, .. } = action {
-            let group = if *dev {
-                "devDependencies"
-            } else {
-                "dependencies"
-            };
+        if let Some(Edit::Add { packages, dev }) = options.edit {
+            let group = dependency_group(dev);
             for name in packages.iter().filter(|s| graph::valid_name(s)) {
                 let (_, record) =
                     graph::lookup(&lock.packages, "", name).context("missing direct dependency")?;
@@ -144,7 +145,7 @@ pub fn sync(
             },
         )?;
         builds.collect("", &data)?;
-        builds.authorize(action.builds(), hardlink, offline)?;
+        builds.authorize(allow_build, hardlink, offline)?;
         Ok(builds)
     };
     let check = || -> Result<()> {
@@ -154,7 +155,7 @@ pub fn sync(
         );
         Ok(())
     };
-    if !relock && action.builds().is_empty() {
+    if !relock && allow_build.is_empty() {
         return super::publication::prepare_modules(
             root,
             db,

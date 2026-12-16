@@ -378,8 +378,6 @@ fn collect_provisioned(
         let Some(version) = provisioned_version(&path, name) else {
             continue;
         };
-        // A label that does not describe the installed version is unresolved
-        // state; never delete it.
         if !label_matches(label, &version) {
             continue;
         }

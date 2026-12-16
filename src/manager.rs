@@ -1,4 +1,7 @@
-use crate::{cli::Action, node::Node, project::Project};
+use crate::{
+    node::Node,
+    project::{Edit, Project},
+};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 use std::{
@@ -11,6 +14,28 @@ use std::{
 
 pub fn check(status: ExitStatus, action: &str) -> Result<()> {
     ensure!(status.success(), "{action} failed ({status})");
+    Ok(())
+}
+
+pub fn default_spec(name: &str, modern_yarn: bool) -> &'static str {
+    match name {
+        "pnpm" => "pnpm@10",
+        "bun" => "bun@1",
+        "yarn" if modern_yarn => "yarn@4",
+        "yarn" => "yarn@1",
+        _ => "npm",
+    }
+}
+
+pub fn validate_binary(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && !name.starts_with('-')
+            && !name.contains(['/', '\\', ':'])
+            && name != "."
+            && name != "..",
+        "expected a local binary name, e.g. `jsl exec tsc`"
+    );
     Ok(())
 }
 
@@ -421,16 +446,11 @@ impl Manager {
         Ok(cmd)
     }
 
-    pub fn edit(&self, home: &Path, node: &Node, project: &Project, action: &Action) -> Result<()> {
+    pub fn edit(&self, home: &Path, node: &Node, project: &Project, edit: Edit<'_>) -> Result<()> {
         let npm = self.name == "npm";
-        let (verb, packages, dev) = match action {
-            Action::Add { packages, dev, .. } => {
-                (if npm { "install" } else { "add" }, packages, *dev)
-            }
-            Action::Remove { packages, .. } => {
-                (if npm { "uninstall" } else { "remove" }, packages, false)
-            }
-            _ => unreachable!(),
+        let (verb, packages, dev) = match edit {
+            Edit::Add { packages, dev } => (if npm { "install" } else { "add" }, packages, dev),
+            Edit::Remove(packages) => (if npm { "uninstall" } else { "remove" }, packages, false),
         };
         let mut cmd = self.cmd(home, node, &project.package)?;
         cmd.env("JSLOOM_INSTALL_ROOT", &project.root).arg(verb);
@@ -501,14 +521,6 @@ impl Manager {
         name: &str,
         args: &[OsString],
     ) -> Result<Command> {
-        ensure!(
-            !name.is_empty()
-                && !name.starts_with('-')
-                && !name.contains(['/', '\\', ':'])
-                && name != "."
-                && name != "..",
-            "expected a local binary name"
-        );
         if let Some(pm) = manager
             && pm.name == "yarn"
             && project.root.join(".pnp.cjs").is_file()

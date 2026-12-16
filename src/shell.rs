@@ -97,16 +97,10 @@ pub fn dispatch(home: &Path, name: &str) -> Result<Command> {
         manager::command(home, &node, &node.bin, name)?
     } else {
         let requested = if name == "npx" { "npm" } else { name };
-        let fallback = match requested {
-            "pnpm" => "pnpm@10",
-            "yarn" => "yarn@1",
-            "bun" => "bun@1",
-            _ => "npm",
-        };
         let pin = project_manager
             .as_deref()
             .filter(|pin| pin.split('@').next() == Some(requested))
-            .unwrap_or(fallback);
+            .unwrap_or_else(|| manager::default_spec(requested, false));
         let pm = Manager::ensure(home, &node, pin)?;
         if name == "npx" {
             manager::command(home, &node, &pm.bin, name)?
