@@ -144,6 +144,20 @@ class AgentTests(ProjectCase):
         package.write_text(package.read_text() + "\n")
         self.jsl("run", "--direct", "--no-sync", "args", cwd=member, code=1)
 
+    def test_exact_bundled_npm_pin_works_offline_without_bypassing_checksums(self):
+        npm = sp.check_output(["npm", "--version"], text=True).strip()
+        data = json.loads(self.manifest.read_text())
+        data["packageManager"] = f"npm@{npm}"
+        self.manifest.write_text(json.dumps(data))
+        self.jsl("sync")
+        self.assertIn("v" + self.version, self.jsl("run", "--no-sync", "ok").stdout)
+        self.assertFalse((self.home / "managers").exists())
+        data["packageManager"] += "+sha512." + "0" * 128
+        self.manifest.write_text(json.dumps(data))
+        self.assertIn(
+            "not installed", self.jsl("run", "--no-sync", "ok", code=1).stderr
+        )
+
     def test_no_sync_does_not_bootstrap_tools(self):
         self.assertEqual(set(self.jsl("run").stdout.splitlines()), {"ok", "fail"})
         self.env["JSLOOM_MANAGED_ONLY"] = "1"

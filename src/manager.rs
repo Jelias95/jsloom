@@ -348,12 +348,28 @@ impl Manager {
     }
 
     pub fn for_project(home: &Path, node: &Node, spec: &str, allow_install: bool) -> Result<Self> {
-        let (name, bin) = if spec == "npm" {
-            ("npm", node.bin.clone())
-        } else {
-            let (name, pin) = spec.split_once('@').context("expected manager@version")?;
-            (name, provision(home, node, name, pin, allow_install)?)
-        };
+        if spec == "npm" || spec.starts_with("npm@") {
+            #[derive(serde::Deserialize)]
+            struct Bundled<'a> {
+                version: &'a str,
+            }
+            let bytes = fs::read(node.bin.join(if cfg!(windows) {
+                "node_modules/npm/package.json"
+            } else {
+                "../lib/node_modules/npm/package.json"
+            }))?;
+            let Bundled { version } = serde_json::from_slice(&bytes)?;
+            if spec == "npm" || (!spec.contains('+') && spec.strip_prefix("npm@") == Some(version))
+            {
+                return Ok(Self {
+                    bin: node.bin.clone(),
+                    name: "npm".into(),
+                    id: format!("npm@{version}"),
+                });
+            }
+        }
+        let (name, pin) = spec.split_once('@').context("expected manager@version")?;
+        let bin = provision(home, node, name, pin, allow_install)?;
         // pnpm 12's npm wrapper is a shebang-less script until its lifecycle
         // hooks run. Bootstrap disables hooks; use the shipped executable.
         let native = || {
@@ -372,20 +388,7 @@ impl Manager {
                 crate::platform::NPM_OS
             ))
         };
-        let version = if spec == "npm" {
-            let metadata: serde_json::Value =
-                serde_json::from_slice(&fs::read(bin.join(if cfg!(windows) {
-                    "node_modules/npm/package.json"
-                } else {
-                    "../lib/node_modules/npm/package.json"
-                }))?)?;
-            metadata["version"]
-                .as_str()
-                .context("missing bundled npm version")?
-                .to_owned()
-        } else {
-            fs::read_to_string(bin.join(".jsloom-version"))?
-        };
+        let version = fs::read_to_string(bin.join(".jsloom-version"))?;
         let bin = if name == "pnpm" {
             let dir = native();
             if executable(&dir, "pnpm").is_file() {
