@@ -208,7 +208,7 @@ jobs:
           file "$ASSET" | grep static
           docker run --rm -v "$PWD/$ASSET:/usr/local/bin/jsl:ro" \
             -v "$PWD/tests/desktop.py:/test.py:ro" node:24-alpine \
-            sh -ec 'apk add --no-cache curl python3 && python3 /test.py /usr/local/bin/jsl --system-node'
+            sh -ec 'apk add --no-cache curl python3 deno && python3 /test.py /usr/local/bin/jsl --system-node'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.asset }}

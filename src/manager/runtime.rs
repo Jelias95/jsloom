@@ -114,21 +114,31 @@ impl<'a> Request<'a> {
             ("DENO_INSTALL", ".deno")
         };
         let user = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        let bin = env::var_os(key)
-            .map(PathBuf::from)
-            .or_else(|| env::var_os(user).map(|path| PathBuf::from(path).join(dir)))?
-            .join("bin");
-        let path = executable(&bin, self.name);
-        if !bin.is_absolute()
-            || !path.is_file()
-            || platform::canonicalize(&path).ok()? == env::current_exe().ok()?
-        {
-            return None;
+        let select = |bin: PathBuf| {
+            let path = executable(&bin, self.name);
+            if !bin.is_absolute()
+                || !path.is_file()
+                || platform::canonicalize(&path).ok()? == env::current_exe().ok()?
+            {
+                return None;
+            }
+            let version = version_of(home, self.name, &path, probe)?;
+            self.range
+                .satisfies(&Version::parse(&version).ok()?)
+                .then(|| self.manager(bin, &version))
+        };
+        if let Some(root) = env::var_os(key) {
+            return select(Path::new(&root).join("bin"));
         }
-        let version = version_of(home, self.name, &path, probe)?;
-        self.range
-            .satisfies(&Version::parse(&version).ok()?)
-            .then(|| self.manager(bin, &version))
+        let local =
+            env::var_os(user).and_then(|root| select(Path::new(&root).join(dir).join("bin")));
+        if local.is_some() || self.name != "deno" || !platform::musl_host() {
+            return local;
+        }
+        // Never probe PATH: it may include executables from the checkout.
+        ["/usr/local/bin", "/usr/bin", "/bin"]
+            .into_iter()
+            .find_map(|dir| select(PathBuf::from(dir)))
     }
 
     fn provision(&self, home: &Path) -> Result<Manager> {
@@ -294,7 +304,10 @@ fn package(name: &str) -> Result<String> {
         let suffix = if platform::musl_host() { "-musl" } else { "" };
         Ok(format!("@oven/bun-{os}-{cpu}{suffix}"))
     } else {
-        ensure!(!platform::musl_host(), "Deno Linux releases require glibc");
+        ensure!(
+            !platform::musl_host(),
+            "managed Deno downloads require glibc; install a matching system Deno (on Alpine: apk add deno) and use jsl sync without JSLOOM_MANAGED_ONLY"
+        );
         let suffix = if cfg!(target_os = "linux") {
             "-glibc"
         } else {
