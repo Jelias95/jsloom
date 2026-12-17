@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/Jelias95/jsloom/actions/workflows/ci.yml/badge.svg)](https://github.com/Jelias95/jsloom/actions/workflows/ci.yml) · [Releases](https://github.com/Jelias95/jsloom/releases) · [MIT license](LICENSE)
 
-**Run JavaScript projects with the Node version and package manager each checkout expects.** `jsl` reads your existing pins and lockfiles, finds or installs the tools, and runs the package script. No shell hook, daemon, global Node install or new project file is required.
+**Run Node, Bun and Deno projects with the tools each checkout expects.** `jsl` reads existing manifests, pins and lockfiles. It finds or installs the runtime, syncs dependencies if needed and runs the selected script or task. No shell hook, daemon or global Node installation required.
 
 ```sh
 jsl info       # See the selected tools, install status and available scripts
@@ -44,7 +44,7 @@ Check with `jsl --version`. **Rerun the installer to upgrade.** No administrator
 
 ## First run
 
-In an existing checkout, start with **`jsl info`**. It shows the project, selected Node and package manager, install status and a short list of scripts. Use `jsl run` for the full list or `jsl info --json` for automation. None of these commands install dependencies or run project code.
+In an existing checkout, start with **`jsl info`**. It shows the runtime, manager, install status and a short list of scripts or Deno tasks. Use `jsl run` for the full list or `jsl info --json` for automation. None of these commands install dependencies or run project code.
 
 In a **trusted** project, pick a script and run it. You don't need a separate install step. In a workspace, JSLoom installs at the root and runs the script in the selected member.
 
@@ -80,12 +80,28 @@ Direct execution preserves the package directory, workspace binary search path, 
 | | Existing package manager | JSLoom native |
 |---|---|---|
 | Choose it for | Existing repositories, workspaces, private registries, custom manager features | Standalone projects using supported public npm packages and local libraries |
-| Selection | Existing npm, pnpm, Yarn or Bun configuration | A `jsloom.lock` at the project root |
+| Selection | Existing npm, pnpm, Yarn, Bun or Deno configuration | A `jsloom.lock` at the project root |
 | Installation | Delegated to the project's manager | JSLoom resolves, verifies and stages dependencies |
 | Install scripts | Manager policy | Blocked until explicitly approved |
 | New files in an existing repo | No JSLoom configuration or lockfile | `jsloom.lock`; migration keeps the original lock |
 
-There is **no automatic migration**. `jsl init` in an empty directory defaults to pnpm. Use `jsl --manager npm init` for npm or `jsl init --native` for [native mode](#native-mode).
+There is **no automatic migration**. Existing checkouts without a manager signal still use npm.
+
+### Start a new project
+
+Run **one** of these in an empty directory:
+
+| Command | Result |
+|---|---|
+| `jsl init` or `jsl init node` | Node with JSLoom's installer: `package.json` and `jsloom.lock` |
+| `jsl init bun` | `bun init --minimal --yes`, including Bun's type definitions and lockfile |
+| `jsl init deno` | `deno init --empty`, including `main.ts` and a `dev` task in `deno.json` |
+| `jsl init --manager pnpm` | Node with a pinned pnpm manager. Also accepts `npm` or `yarn`. |
+| `jsl init node --manager bun` | Node with Bun managing dependencies. Records Node in `engines.node`. |
+
+**Upgrading from 2.x:** `jsl init` now defaults to native Node instead of pnpm. Use `jsl init --manager pnpm` for the old behavior. Existing `jsl init --native` scripts still work.
+
+Teammates don't need JSLoom to use the Bun or Deno projects. For example, after `jsl init deno`, both `jsl run dev` and `deno task dev` start the same watcher. Use `jsl exec deno test` to run Deno's built-in test runner; `jsl run test` runs a task named `test` if defined. JSLoom doesn't add Deno permission grants. Use `jsl add is-odd` for npm packages or `jsl add jsr:@std/assert` for JSR; `-D` requires `package.json`.
 
 ### Everyday commands
 
@@ -97,7 +113,7 @@ There is **no automatic migration**. `jsl init` in an empty directory defaults t
 | Remove a dependency | `jsl remove zod` |
 | Check for updates | `jsl outdated` · `jsl outdated --all` |
 | Install a managed runtime or manager | `jsl install node@22` · `jsl install pnpm@10` |
-| Write an exact Node pin | `jsl pin node@22` writes `.node-version` |
+| Pin the current project | `jsl pin node@24`, `jsl pin bun@1` or `jsl pin deno@2` writes the corresponding exact version file |
 | Run a standalone package through npm, possibly downloading it | `jsl x prettier@3 --version` |
 | Install a persistent CLI in an isolated npm prefix | `jsl tool install prettier@3` |
 | Inspect command-specific flags | `jsl sync --help` |
@@ -116,7 +132,7 @@ jsl -C ../feature doctor --json && jsl -C ../feature run --no-sync test
 
 **Agent decision path**
 
-1. Inspect `info --json`. Confirm `root`, `package`, `checkout.branch` and `scripts`. A detached HEAD has a null branch. Outside Git, `checkout` can be null.
+1. Inspect `info --json`. Confirm `root`, `package`, `checkout.branch`, `runtime`, `manager` and `scripts`. `selected_node` and `selected_manager` describe verified local Node and Bun/Deno installations; `installed_*` describes the last sync. An unverified tool can be null. A detached HEAD has a null branch. Outside Git, `checkout` can be null.
 2. If `doctor --json` exits zero with `status: "ready"`, **skip sync** and go to step 4. For `not synced`, `missing dependencies` or `inputs changed`, continue to step 3. For `interrupted`, see [recovery](#troubleshooting). Stop on unexpected errors or missing JSON.
 3. Only install if authorized. For a standalone development checkout, `jsl prepare --dry-run --json` checks local compatibility. If compatible, `jsl prepare --json` installs without running install hooks or migrating. Otherwise use `jsl sync --locked` for native locks, or `jsl sync` for the original manager **only** if lifecycle scripts and possible lockfile edits are authorized. Stop on new build permissions or unexpected errors. Rerun `doctor` before continuing.
 4. Use `run --no-sync` or `exec --no-sync` for the actual task. They refuse provisioning or a stale install. They **do not** prevent the launched code from writing files or accessing the network. The launched program's exit status is returned.
@@ -149,7 +165,7 @@ jsl isolate --ref main --offline test    # Local revision; no fetch
 jsl isolate --ref HEAD~1 test -- --watch
 ```
 
-`isolate` uses `git archive`, prepares private dependencies under `$JSLOOM_HOME/sessions`, sets `JSLOOM_COMMIT`, runs the script, returns its exit status and removes the snapshot even on script failure. It uses the same lock restrictions as `prepare`. Git archive attributes apply; Git metadata and submodule contents are unavailable. Symlinks and tracked `node_modules` are rejected. Use a real worktree for projects that need them.
+`isolate` uses `git archive`, prepares private dependencies under `$JSLOOM_HOME/sessions`, sets `JSLOOM_COMMIT`, runs the script and removes the snapshot even on failure. It uses the same lock restrictions as `prepare` for Node and Bun. Deno requires `deno.lock` and uses `deno install --frozen` with `--cached-only` when offline. Git archive attributes apply; Git metadata and submodule contents are unavailable. Symlinks and tracked `node_modules` are rejected.
 
 **Not a sandbox:** only run trusted commits. Scripts inherit your user permissions, environment and network access even with `--offline`. After a forced termination, preview `jsl gc` and use `jsl gc --apply` when idle to remove leftover snapshots.
 
@@ -157,13 +173,15 @@ jsl isolate --ref HEAD~1 test -- --watch
 
 **Node**, in priority order: `devEngines.runtime` or `engines.runtime` for Node, `.node-version`, `.nvmrc`, `volta.node`, ancestor version files up to the Git boundary, `engines.node`, then `lts/*`. An exact pin is the reproducible choice.
 
-JSLoom prefers a matching managed Node, then checks fnm, nvm and system installations. It never searches `PATH` for a Node shim. On Unix it reads release headers and bundled npm metadata. On Windows it probes complete installations under fnm, nvm-windows and `Program Files` by running their `node.exe` directly and caches the version. Set `JSLOOM_MANAGED_ONLY=1` to disable borrowing. Borrowed installs aren't copied or collected. Downloads are checked against the official SHA-256 manifest over HTTPS.
+JSLoom chooses the highest compatible **local** Node across managed, fnm, nvm and system installations. Managed wins a version tie. Installing an older Node for another checkout won't downgrade an unpinned project. A newer matching local release can change selection; `doctor` flags a mismatch with the last sync. Pin an exact release to prevent drift. `JSLOOM_MANAGED_ONLY=1` disables borrowing. Downloads are verified against the official SHA-256 manifest over HTTPS.
 
-**Manager:** `jsloom.lock` selects native mode. Otherwise JSLoom reads `packageManager` and the manager lockfile. Conflicting signals stop the command. `--manager` is for unpinned projects. Without a signal, existing projects use bundled npm. Unpinned pnpm uses 10, Bun uses 1, and Yarn uses 1 or 4 based on configuration. Manager pins must be numeric, not URLs. Deno is install-only.
+**Manager:** `jsloom.lock` selects native mode. Otherwise JSLoom reads `packageManager` and the manager lockfile. Conflicting signals stop the command. `--manager` is for unpinned projects. Unpinned pnpm uses 10, Bun uses 1, Deno uses 2 and Yarn uses 1 or 4 based on configuration. Manager pins must be numeric, not URLs.
 
 If the selected Node already bundles the exact pinned npm version, JSLoom uses it directly. A checksum pin still requires separate verification.
 
-For Bun projects, `prepare`, `isolate`, `sync`, `run` and `exec` can reuse a compatible Bun from `$BUN_INSTALL/bin` or `~/.bun/bin` without provisioning Node. Explicit Node requirements are still honored. Checksum pins and `JSLOOM_MANAGED_ONLY=1` use managed tooling.
+**Bun and Deno:** JSLoom can download the official platform binaries directly, verifying SHA-512 without invoking Node or npm. It can also reuse compatible tools under `$BUN_INSTALL/bin` or `~/.bun/bin` and `$DENO_INSTALL/bin` or `~/.deno/bin`. Bun honors `.bun-version` and explicit Node requirements. Deno reads `.deno-version` before `.dvmrc`; managed Deno on Linux requires glibc. Inspection uses cached binary identities rather than executing tools. This also applies to borrowed Node on Windows.
+
+`deno.json` and `deno.jsonc` are recognized without `package.json`. In a mixed directory, a Node manager pin, lock or package scripts keep the Node/Bun workflow. Otherwise Deno tasks or `deno.lock` select Deno. To select Deno explicitly where no manager is pinned, use `--manager deno`. Each Deno configuration is treated as a project root. Use `sync` and `run`, not native migration or `prepare`. `jsl node`, `jsl x` and `jsl tool` explicitly request Node even in a Deno or Bun project.
 
 **Lockfile writes:** a fresh locked npm checkout uses `npm ci`. An existing npm install uses `npm install`, which can update its lockfile. Other locked managers use frozen or immutable mode. `--locked` is a native flag, not a way to change npm's behavior.
 
@@ -177,7 +195,7 @@ eval "$(jsl env --off)"  # Remove JSLoom's shims from PATH
 
 On Windows use `jsl env | Invoke-Expression` in PowerShell and `jsl env --off | Invoke-Expression` to deactivate.
 
-Activation adds shims for `node`, `npm`, `npx`, `pnpm`, `yarn` and `bun`. Changing directories doesn't execute code. Invoking a shim can install a tool but doesn't automatically sync dependencies. Keep one `PATH` manager in charge: avoid competing fnm/nvm auto-switch hooks. JSLoom never edits your shell profile.
+Activation adds shims for `node`, `npm`, `npx`, `pnpm`, `yarn`, `bun` and `deno`. Changing directories doesn't execute code. Invoking a shim can install a tool but doesn't automatically sync dependencies. Keep one `PATH` manager in charge: avoid competing fnm/nvm auto-switch hooks. JSLoom never edits your shell profile.
 
 ## Native mode
 
@@ -185,7 +203,7 @@ Try a new project without a separate package manager:
 
 ```sh
 mkdir loom-demo && cd loom-demo
-jsl init --native
+jsl init
 jsl add is-odd
 jsl node -p 'require("is-odd")(3)'   # true
 jsl sync --offline
@@ -212,7 +230,7 @@ jsl sync --locked         # Install the imported graph
 jsl doctor
 ```
 
-Import supports npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, Yarn Classic v1 registry locks with strong integrity hashes, and Bun text locks v1/v2 including nested registry packages. Bun aliases are not supported. Keep modern Yarn, binary Bun locks, workspace graphs, private registries, patches, Git dependencies, local tarballs, `prepare` and implicit `binding.gyp` builds on their original manager.
+Import supports npm package-lock and shrinkwrap v2/v3, single-importer pnpm v9 with exact snapshots, Yarn Classic v1 registry locks with strong integrity hashes, and Bun text locks v1/v2 including nested registry packages. Registry aliases such as `legacy@npm:is-number@5.0.0` retain the real package identity. Keep modern Yarn, binary Bun locks, workspace graphs, private registries, patches, Git dependencies, local tarballs, `prepare` and implicit `binding.gyp` builds on their original manager.
 
 For pnpm, plain and peer-qualified snapshots are supported when each package version has one unambiguous context and the same peer hosts are visible from Node. This includes optional peers and locked, automatically installed root hosts. Conflicting versions, missing hosts and multiple contexts for one package version are rejected. Keep those projects on pnpm. Export to pnpm still refuses peer graphs.
 
@@ -318,6 +336,8 @@ cargo build --locked --release
 export JSLOOM_BIN="$PWD/target/release/jsl"
 python3 -B tests/agents.py
 python3 -B tests/native.py
+python3 -B tests/node_selection.py  # Node 24 LTS and a managed Node 22 download
+python3 -B tests/runtimes.py        # Real Bun and Deno, including a Git snapshot
 python3 tests/model.py
 uv run --no-project --with z3-solver==4.15.4.0 python tests/proofs.py
 for pm in npm pnpm yarn bun; do python3 -B tests/managers.py "$pm" || exit 1; done
@@ -329,7 +349,7 @@ Integration tests need Git, Python 3 and a real Node distribution with npm. The 
 
 `python tests/desktop.py /path/to/jsl` exercises managed Node, shims, npm, migration, offline installs, hardlink cleanup, script arguments, package executables, sleep and rollback in a temporary project. It also launches provisioned Bun, pnpm and Deno. The Alpine job passes `--system-node` to borrow Node and skip glibc-only Deno.
 
-For the same targeted mutation check as CI, install [cargo-mutants](https://github.com/sourcefrog/cargo-mutants) 27.1.0 and run `bash tests/mutations.sh` on Linux. It changes one decision at a time in dependency lookup, platform selection, name validation and Bun lock import, then runs the Rust tests. Inspect surviving changes in `mutants.out/` and add a behavioral assertion or simplify redundant code. The gate covers these decisions, not every branch in the CLI.
+For the same targeted mutation check as CI, install [cargo-mutants](https://github.com/sourcefrog/cargo-mutants) 27.1.0 and run `bash tests/mutations.sh` on Linux. It mutates initialization choices, dependency lookup, platform selection, name validation and Bun lock import, then runs the Rust tests. Inspect surviving changes in `mutants.out/` and add a behavioral assertion or simplify redundant code. The gate covers these decisions, not every branch in the CLI.
 
 `bench/launch.py` reports warm launch median and p95. Linux x64 release CI checks the median direct runner against Node and npm on the same runner. `bench/resolve.py` measures a native `add` in fresh homes with empty caches and rejects comparisons if the lock bytes differ. Use exact package versions; network latency is included.
 
@@ -339,7 +359,7 @@ For first-install timings, run `python3 -B bench/first.py /path/to/npm-project -
 
 **Code map:** [CLI options](src/cli.rs) · [dispatch](src/main.rs) · [setup](src/cli/setup.rs) · [reports](src/cli/report.rs) · [project selection](src/project.rs) · [launch and sync policy](src/backend.rs) · [compatibility](src/manager.rs) · [native installer](src/native/install.rs) · [hook policy](src/native/hooks.rs) · [recovery](src/native/publication.rs) · [registry](src/registry.rs) · [inventory and health](src/registry/inventory.rs)
 
-The [lease model](tests/model.py) explores 419 reachable states with concurrent launchers, an editor, a disposable process tree and garbage collection. Removing the preparation gate or lease inheritance must produce counterexamples. [Z3 checks](tests/proofs.py) cover file exchange and recovery invariants, compare the real CLI against 144 peer graphs and 360 migration cases, and detect the removal of each of six migration guards. The migration cases vary source identity, lock bytes, manifest drift, native edits, direction and preview mode.
+The [lease model](tests/model.py) explores 419 reachable states with concurrent launchers, an editor, a disposable process tree and garbage collection. Removing the preparation gate or lease inheritance must produce counterexamples. [Z3 checks](tests/proofs.py) cover file exchange and recovery invariants, compare the CLI against 144 peer graphs, 360 migration cases and 125 manager selections, and detect the removal of each of six migration guards. A separate exhaustive check exercises 64 combinations of Node pins and Git boundaries.
 
 These are bounded models and differential tests, not a proof of the entire implementation. They assume atomic filesystem operations, SQLite transactions and kernel locks. The [native integration suite](tests/native.py) also kills a live installer after publication and checks recovery of the previous files and dependency tree.
 
