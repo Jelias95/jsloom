@@ -76,10 +76,6 @@ fn roots() -> Vec<(PathBuf, Layout)> {
     roots
 }
 
-pub(super) fn resolve(_home: &Path, spec: &Spec) -> Option<Node> {
-    resolve_in(&roots(), spec)
-}
-
 fn prefixes(root: &Path, layout: Layout) -> Vec<PathBuf> {
     match layout {
         Layout::System => vec![root.to_owned()],
@@ -183,7 +179,7 @@ fn parse_header(text: &str) -> Option<(Version, Option<String>)> {
     Some((version, lts.then(|| codename.unwrap_or_default())))
 }
 
-fn resolve_in(roots: &[(PathBuf, Layout)], spec: &Spec) -> Option<Node> {
+fn resolve_found(roots: &[(PathBuf, Layout)], spec: &Spec) -> Option<Found> {
     let mut best: Option<Found> = None;
     for (root, layout) in roots {
         for prefix in prefixes(root, *layout) {
@@ -201,16 +197,33 @@ fn resolve_in(roots: &[(PathBuf, Layout)], spec: &Spec) -> Option<Node> {
             }
         }
     }
-    best.map(|found| Node {
+    best
+}
+
+fn node_from(found: Found) -> (Version, Node) {
+    let node = Node {
         bin: found.prefix.join("bin"),
         version: found.version.to_string(),
-    })
+    };
+    (found.version, node)
+}
+
+pub(super) fn resolve_versioned(
+    _home: &Path,
+    spec: &Spec,
+    _probe: bool,
+) -> Option<(Version, Node)> {
+    resolve_found(&roots(), spec).map(node_from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::parse_spec;
     use super::*;
+
+    fn resolve_in(roots: &[(PathBuf, Layout)], spec: &Spec) -> Option<Node> {
+        resolve_found(roots, spec).map(|entry| node_from(entry).1)
+    }
 
     fn write_exec(path: &Path) {
         fs::write(path, "").unwrap();

@@ -194,6 +194,34 @@ fn accepts(spec: &Spec, version: &Version, lts: Option<&str>) -> bool {
         }
 }
 
+fn exact_version(input: &str) -> Option<Version> {
+    let spec = input.trim();
+    let spec = spec
+        .strip_prefix("node@")
+        .or_else(|| spec.strip_prefix("nodejs@"))
+        .unwrap_or(spec);
+    let spec = spec
+        .strip_prefix('=')
+        .unwrap_or(spec)
+        .trim_start_matches(['v', 'V']);
+    let version = Version::parse(spec).ok()?;
+    (!version.is_prerelease()).then_some(version)
+}
+
+fn highest(managed: Option<(Version, Node)>, external: Option<(Version, Node)>) -> Option<Node> {
+    match (managed, external) {
+        (Some((managed_version, managed)), Some((external_version, external))) => {
+            Some(if external_version > managed_version {
+                external
+            } else {
+                managed
+            })
+        }
+        (Some((_, node)), None) | (None, Some((_, node))) => Some(node),
+        (None, None) => None,
+    }
+}
+
 pub fn matches(spec: &str, version: &str, lts: Option<&str>) -> Result<bool> {
     Ok(accepts(&parse_spec(spec)?, &Version::parse(version)?, lts))
 }
@@ -352,17 +380,18 @@ fn complete(bin: &Path) -> bool {
     REQUIRED.iter().all(|file| bin.join(file).is_file())
 }
 
-fn installed(home: &Path, version: &Version) -> Option<Node> {
-    let dir = runtime_dir(home, version);
-    let bin = bin_dir(&dir);
-    if !complete(&bin) {
-        return None;
-    }
-    crate::used_runtime(&dir);
-    Some(Node {
+fn locate(home: &Path, version: &Version) -> Option<Node> {
+    let bin = bin_dir(&runtime_dir(home, version));
+    complete(&bin).then(|| Node {
         bin,
         version: version.to_string(),
     })
+}
+
+fn installed(home: &Path, version: &Version) -> Option<Node> {
+    let node = locate(home, version)?;
+    crate::used_runtime(&runtime_dir(home, version));
+    Some(node)
 }
 
 fn checksum(shasums: &str, file: &str) -> Option<String> {
@@ -468,20 +497,52 @@ pub fn ensure_managed(home: &Path, spec: &str) -> Result<Node> {
     resolve(home, spec, false, true)
 }
 
-fn resolve(home: &Path, spec: &str, borrow: bool, allow_install: bool) -> Result<Node> {
+// Inventory must not execute an uncached external runtime to learn its version.
+pub fn local(home: &Path, spec: &str) -> Result<Option<Node>> {
     ensure!(
         home.is_absolute(),
         "JSLoom home must be an absolute path: {}",
         home.display()
     );
     let parsed = parse_spec(spec)?;
-    let target = target()?.index;
-    if let Some(node) =
-        pick(&scan(home), &parsed, target).and_then(|version| installed(home, &version))
+    Ok(selection(home, spec, &parsed, !managed_only(), false))
+}
+
+fn selection(home: &Path, request: &str, spec: &Spec, borrow: bool, probe: bool) -> Option<Node> {
+    if let Some(version) = exact_version(request) {
+        if let Some(node) = locate(home, &version) {
+            return Some(node);
+        }
+    } else if let Some(version) = pick(&scan(home), spec, "")
+        && let Some(node) = locate(home, &version)
     {
-        return Ok(node);
+        return highest(
+            Some((version, node)),
+            if borrow {
+                external::resolve_versioned(home, spec, probe)
+            } else {
+                None
+            },
+        );
     }
-    if borrow && let Some(node) = external::resolve(home, &parsed) {
+    if borrow {
+        external::resolve_versioned(home, spec, probe).map(|(_, node)| node)
+    } else {
+        None
+    }
+}
+
+fn resolve(home: &Path, spec: &str, allow_borrow: bool, allow_install: bool) -> Result<Node> {
+    ensure!(
+        home.is_absolute(),
+        "JSLoom home must be an absolute path: {}",
+        home.display()
+    );
+    let parsed = parse_spec(spec)?;
+    if let Some(node) = selection(home, spec, &parsed, allow_borrow, true) {
+        if node.bin.starts_with(runtime_root(home)) {
+            crate::used_runtime(crate::platform::node_root(&node.bin)?);
+        }
         return Ok(node);
     }
     ensure!(allow_install, "Node {spec} not installed; run jsl sync");
@@ -489,6 +550,7 @@ fn resolve(home: &Path, spec: &str, borrow: bool, allow_install: bool) -> Result
         !crate::platform::musl_host(),
         "official Node Linux downloads require glibc; install a matching musl Node with npm and headers"
     );
+    let target = target()?.index;
     let entries = index(home)?;
     let version = pick(&entries, &parsed, target)
         .with_context(|| format!("no stable Node release matches {spec:?}"))?;
@@ -614,16 +676,41 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let home = dir.path();
         let bin = fake_install(home, "24.3.1", Some("Jod"))?;
-        let node = ensure(home, "lts/jod")?;
+        let node = ensure_managed(home, "lts/jod")?;
         assert_eq!(node.version, "24.3.1");
         assert_eq!(node.bin, bin);
-        assert_eq!(node, ensure(home, "24")?);
+        assert_eq!(node, ensure_managed(home, "24")?);
         assert_eq!(node, ensure(home, "v24.3.1")?);
         assert!(
             !home.join("runtimes/.lock").exists(),
             "reuse must not take the install lock"
         );
         Ok(())
+    }
+
+    #[test]
+    fn highest_compatible_prefers_managed_only_on_ties() {
+        let candidate = |version: &str, bin: &str| {
+            Some((
+                Version::parse(version).unwrap(),
+                Node {
+                    version: version.into(),
+                    bin: bin.into(),
+                },
+            ))
+        };
+        for (external, expected) in [
+            ("22.9.0", "managed"),
+            ("22.10.0", "managed"),
+            ("22.11.0", "borrowed"),
+        ] {
+            let chosen = highest(
+                candidate("22.10.0", "managed"),
+                candidate(external, "borrowed"),
+            )
+            .unwrap();
+            assert_eq!(chosen.bin, Path::new(expected));
+        }
     }
 
     #[test]
