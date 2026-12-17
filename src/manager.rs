@@ -347,6 +347,19 @@ impl Manager {
         check(cmd.args(packages).status()?, "dependency edit")
     }
 
+    pub fn install_deno(&self, home: &Path, project: &Project, offline: bool) -> Result<()> {
+        let mut cmd = self.cmd(home, None, &project.root)?;
+        cmd.env("JSLOOM_INSTALL_ROOT", &project.root).arg("install");
+        if project.locked() {
+            // Deno 2.0 only documents --frozen; newer releases retain it as an alias.
+            cmd.arg("--frozen");
+        }
+        if offline {
+            cmd.arg("--cached-only");
+        }
+        check(cmd.status()?, "Deno install")
+    }
+
     pub fn install(
         &self,
         home: &Path,
@@ -360,12 +373,6 @@ impl Manager {
         let existing = project.root.join("node_modules").try_exists()?;
         eprintln!("jsl: syncing {} with {}", project.root.display(), self.id);
         match self.name.as_str() {
-            "deno" => {
-                cmd.arg("install");
-                if locked {
-                    cmd.arg("--frozen");
-                }
-            }
             "npm" if locked && !existing => {
                 cmd.arg("ci");
             }

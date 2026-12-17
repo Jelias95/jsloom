@@ -194,10 +194,10 @@ pub enum Action {
     /// Install project dependencies even if they look current.
     #[command(after_help = "Usually 'jsl run <script>' is enough. It syncs only when needed.")]
     Sync {
-        /// Native: reject drift instead of resolving new versions.
+        /// Native or Deno: require an existing lock and reject dependency drift.
         #[arg(long)]
         locked: bool,
-        /// Native: require local Node and cached artifacts; implies --locked.
+        /// Native or Deno: require installed tools and cached dependencies; implies --locked.
         #[arg(long)]
         offline: bool,
         /// Native: share read-only files on one filesystem. Never chmod them.
