@@ -268,8 +268,45 @@ def peer_oracle(root):
     print(f"{checked} peer graphs matched Z3")
 
 
+def runtime_oracle(root):
+    """A tool-free inspection must respect each authoritative manager signal."""
+    app = root / "selection"
+    app.mkdir()
+    env = dict(os.environ, JSLOOM_HOME=str(root / "selection-home"))
+    names = ["npm", "pnpm", "yarn", "bun"]
+    locks = ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock"]
+    manager = Int("manager")
+    choices = [None, *range(len(names))]
+    checked = 0
+    for pin, lock, request in itertools.product(choices, repeat=3):
+        solver = Solver()
+        signals = [s for s in (pin, lock, request) if s is not None]
+        solver.add(*(manager == s for s in signals or [0]))
+        data = {} if pin is None else {"packageManager": names[pin] + "@1.0.0"}
+        (app / "package.json").write_text(json.dumps(data))
+        if lock is not None:
+            (app / locks[lock]).touch()
+        cmd = [JSL, "info", "--json"]
+        if request is not None:
+            cmd.extend(["--manager", names[request]])
+        result = subprocess.run(cmd, check=False, env=env, cwd=app, capture_output=True)
+        if lock is not None:
+            (app / locks[lock]).unlink()
+        if solver.check() == sat:
+            expected = names[solver.model()[manager].as_long()]
+            result.check_returncode()
+            actual = json.loads(result.stdout)["manager"].split("@")[0]
+            if actual != expected:
+                raise AssertionError((signals, actual, expected))
+        elif result.returncode != 1:
+            raise AssertionError((signals, result))
+        checked += 1
+    print(f"{checked} manager selections matched Z3")
+
+
 if __name__ == "__main__":
     publication()
     with tempfile.TemporaryDirectory() as tmp:
         migration_oracle(Path(tmp))
         peer_oracle(Path(tmp))
+        runtime_oracle(Path(tmp))
