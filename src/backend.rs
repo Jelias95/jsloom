@@ -161,13 +161,8 @@ pub fn isolated(
     target.validate(project)?;
     let env = Environment::select(home, project, !offline)?;
     if let Some(pm) = env.manager().filter(|pm| pm.name == "deno") {
-        ensure!(project.locked(), "isolate requires deno.lock");
-        let mut install = pm.cmd(home, env.node(), &project.root)?;
-        install.args(["install", "--frozen"]);
-        if offline {
-            install.arg("--cached-only");
-        }
-        crate::manager::check(install.status()?, "Deno snapshot install")?;
+        ensure!(project.locked(), "isolate requires a Deno lockfile");
+        pm.install_deno(home, project, offline)?;
     } else {
         env.preparation(home, project, offline, false).snapshot()?;
     }
@@ -221,10 +216,17 @@ impl Checkout<'_> {
                 options.allow_build.is_empty(),
                 "--allow-build requires native mode"
             );
-            ensure!(
-                !(options.locked || options.offline || options.hardlink),
-                "sync flags require jsloom.lock; use jsl migrate --dry-run first"
-            );
+            ensure!(!options.hardlink, "--hardlink requires native mode");
+            if options.locked || options.offline {
+                ensure!(
+                    self.project.is_deno(),
+                    "--locked and --offline require native mode or Deno"
+                );
+                ensure!(
+                    self.project.locked(),
+                    "locked sync requires a Deno lockfile"
+                );
+            }
         }
         let root = &self.project.root;
         let guard = crate::session::exclusive(self.home, root)?;
@@ -260,6 +262,8 @@ impl Checkout<'_> {
                 db.invalidate(root)?;
                 if let Some(edit) = options.edit {
                     manager.edit(home, node.as_ref(), project, edit)?;
+                } else if project.is_deno() {
+                    manager.install_deno(home, project, options.offline)?;
                 } else {
                     let rebuild = previous
                         .as_deref()

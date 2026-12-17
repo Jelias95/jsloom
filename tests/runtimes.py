@@ -160,6 +160,41 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse((self.app / "package.json").exists())
         self.assertFalse((self.home / "runtimes/node").exists())
 
+    def test_deno_workspace(self):
+        api = self.app / "packages/api"
+        lib = self.app / "packages/lib"
+        api.mkdir(parents=True)
+        lib.mkdir()
+        (self.app / "deno.jsonc").write_text(
+            '{"workspace":["./packages/*"],"lock":{"path":"deps.lock"},'
+            '"tasks":{"check":"echo root","shared":"echo inherited"},}'
+        )
+        config = api / "deno.json"
+        config.write_text('{"tasks":{"check":"deno run main.ts"}}')
+        (api / "main.ts").write_text('import odd from "is-odd"; console.log(odd(3));')
+        sibling = lib / "package.json"
+        sibling.write_text('{"name":"lib","scripts":{"check":"echo library"}}')
+        self.jsl("sync", "--locked", cwd=api, code=1)
+        self.assertFalse((self.home / "runtimes").exists())
+        self.jsl("pin", "deno@2", cwd=lib)
+        self.assertTrue((self.app / ".deno-version").is_file())
+        self.jsl("add", "is-odd@3.0.1", cwd=api)
+        self.assertIn("is-odd", json.loads(config.read_text())["imports"])
+        lock = self.app / "deps.lock"
+        original = lock.read_bytes()
+        self.jsl("sync", "--offline", cwd=lib)
+        self.assertEqual(self.jsl("run", "--no-sync", "check", cwd=api), "true")
+        self.assertEqual(self.jsl("run", "--no-sync", "check", cwd=lib), "library")
+        self.assertEqual(self.jsl("run", "--no-sync", "shared", cwd=api), "inherited")
+        roots = [item["root"] for item in json.loads(self.jsl("scan", "--json"))]
+        self.assertEqual(roots, [str(self.app)])
+        sibling.write_text('{"name":"lib","dependencies":{"is-number":"7.0.0"}}')
+        self.jsl("doctor", cwd=api, code=1)
+        self.jsl("run", "--no-sync", "check", cwd=api, code=1)
+        self.jsl("sync", "--locked", cwd=api, code=1)
+        self.assertEqual(lock.read_bytes(), original)
+        self.assertFalse((api / "deno.lock").exists())
+
     def test_bun(self):
         self.jsl("init", "bun")
         manifest = self.app / "package.json"

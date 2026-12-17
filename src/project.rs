@@ -1,3 +1,4 @@
+mod deno;
 mod jsonc;
 
 use crate::workspace::Members;
@@ -46,7 +47,7 @@ pub struct Project {
     pub node: String,
     pub node_declared: bool,
     pub manager: String,
-    deno: bool,
+    deno: Option<deno::Workspace>,
     members: Members,
     local_specs: Vec<(String, String)>,
     pub scripts: Value,
@@ -122,7 +123,7 @@ pub fn nearest(start: &Path) -> Option<&Path> {
     None
 }
 
-fn read_pin(dir: &Path, file: &str) -> Result<Option<String>> {
+fn pin_text(dir: &Path, file: &str) -> Result<Option<String>> {
     let path = dir.join(file);
     match fs::metadata(&path) {
         Ok(meta) => ensure!(
@@ -133,7 +134,13 @@ fn read_pin(dir: &Path, file: &str) -> Result<Option<String>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     }
-    let text = fs::read_to_string(&path)?;
+    Ok(Some(fs::read_to_string(path)?))
+}
+
+fn read_pin(dir: &Path, file: &str) -> Result<Option<String>> {
+    let Some(text) = pin_text(dir, file)? else {
+        return Ok(None);
+    };
     let value = text
         .lines()
         .map(|line| line.split('#').next().unwrap_or_default().trim())
@@ -170,7 +177,7 @@ pub fn runtime_spec(dir: &Path, name: &str) -> Result<String> {
 fn deno_spec(dir: &Path) -> Result<String> {
     let value = match read_pin(dir, ".deno-version")? {
         Some(version) => version,
-        None => match read_pin(dir, ".dvmrc")? {
+        None => match pin_text(dir, ".dvmrc")? {
             Some(text) => dvm_pin(&text)
                 .with_context(|| format!("no Deno version in {}", dir.join(".dvmrc").display()))?,
             None => return Ok(DENO_DEFAULT.into()),
@@ -264,8 +271,9 @@ fn select_deno(
     let has_entries = |value: &Value| value.as_object().is_some_and(|map| !map.is_empty());
     Ok(preferred.is_none()
         && !pinned
-        && !data.is_some_and(|p| has_entries(&p["scripts"]))
-        && (has_entries(&config["tasks"]) || dir.join(DENO_LOCK).is_file()))
+        && (config.get("workspace").is_some()
+            || (!data.is_some_and(|p| has_entries(&p["scripts"]))
+                && (has_entries(&config["tasks"]) || dir.join(DENO_LOCK).is_file()))))
 }
 
 fn node_manager(dir: &Path, data: &Value, preferred: Option<&str>) -> Result<String> {
@@ -356,44 +364,24 @@ fn workspace_parent<'a>(
     Ok(None)
 }
 
-/// Workspace root for a package directory. A Deno configuration makes the
-/// directory its own root: Deno has no workspace member syntax JSLoom reads,
-/// and its `deno.lock` never belongs to the parent's installer.
 pub fn root_for(package: &Path) -> Result<PathBuf> {
-    if !package.join("package.json").is_file()
-        || DENO_CONFIG.iter().any(|name| package.join(name).is_file())
-        || package.join(".git").exists()
-    {
+    if package.join(".git").exists() {
         return Ok(package.into());
     }
-    Ok(workspace_parent(package, &manifest(package)?)?
-        .map_or(package, |(root, _, _)| root)
-        .to_owned())
+    Ok(Project::find(package, None)?.root)
 }
 
 impl Project {
     pub fn find(start: &Path, preferred: Option<&str>) -> Result<Self> {
         let package =
             nearest(start).context("no package.json or deno.json found; run `jsl init` first")?;
-        let data = package
+        let mut data = package
             .join("package.json")
             .is_file()
             .then(|| manifest(package))
             .transpose()?;
-        if let Some(mut config) = deno_config(package)?
-            && select_deno(package, data.as_ref(), &config, preferred)?
-        {
-            return Ok(Self {
-                root: package.into(),
-                package: package.into(),
-                node: "none".into(),
-                node_declared: false,
-                manager: deno_spec(package)?,
-                deno: true,
-                members: Members::Single,
-                local_specs: Vec::new(),
-                scripts: config.get_mut("tasks").map(Value::take).unwrap_or_default(),
-            });
+        if let Some(project) = deno::resolve(package, &mut data, preferred)? {
+            return Ok(project);
         }
         ensure!(
             preferred != Some("deno"),
@@ -434,7 +422,7 @@ impl Project {
             node,
             node_declared,
             manager,
-            deno: false,
+            deno: None,
             members,
             local_specs,
             scripts,
@@ -442,11 +430,11 @@ impl Project {
     }
 
     pub fn is_deno(&self) -> bool {
-        self.deno
+        self.deno.is_some()
     }
 
     pub fn runtime(&self) -> &'static str {
-        if self.deno {
+        if self.is_deno() {
             "deno"
         } else if self.manager.starts_with("bun@") && !self.node_declared {
             "bun"
@@ -456,8 +444,8 @@ impl Project {
     }
 
     pub fn locked(&self) -> bool {
-        if self.deno {
-            return self.root.join(DENO_LOCK).is_file();
+        if let Some(workspace) = &self.deno {
+            return workspace.lock.as_ref().is_some_and(|path| path.is_file());
         }
         LOCKS.iter().any(|(file, _)| self.root.join(file).is_file())
     }
@@ -465,7 +453,8 @@ impl Project {
     fn runnable(&self, name: &str, task: &Value) -> bool {
         !name.starts_with('-')
             && (task.is_string()
-                || (self.deno && (task["command"].is_string() || task["dependencies"].is_array())))
+                || (self.is_deno()
+                    && (task["command"].is_string() || task["dependencies"].is_array())))
     }
 
     pub fn script_names(&self) -> impl Iterator<Item = &str> {
@@ -518,20 +507,9 @@ impl Project {
             let path = self.root.join(name);
             path.is_file().then_some(path)
         };
-        if self.deno {
-            inputs.extend(
-                DENO_CONFIG
-                    .iter()
-                    .copied()
-                    .chain([
-                        DENO_LOCK,
-                        "import_map.json",
-                        "package.json",
-                        ".deno-version",
-                        ".dvmrc",
-                    ])
-                    .filter_map(include),
-            );
+        if let Some(workspace) = &self.deno {
+            workspace.inputs(&self.root, &mut inputs)?;
+            inputs.extend([".deno-version", ".dvmrc"].into_iter().filter_map(include));
         } else {
             inputs.push(self.root.join("package.json"));
             self.members.manifests(&self.root, &mut inputs)?;
@@ -563,7 +541,7 @@ impl Project {
         }
         // Deno downloads modules into DENO_DIR, so a different cache is a
         // different installation state for the same sources.
-        let env: &[&str] = if self.deno {
+        let env: &[&str] = if self.is_deno() {
             &["DENO_DIR"]
         } else {
             &[
@@ -652,7 +630,8 @@ mod tests {
             root.join("deno.json"),
             r#"{"tasks":{"all":{"dependencies":["test"]},"test":"deno test"}}"#,
         )?;
-        fs::write(root.join(".dvmrc"), "deno_version=2.1.0")?;
+        fs::write(root.join(".dvmrc"), "other=ignored\ndeno_version=2.1.0")?;
+        assert_eq!(Project::find(root, None)?.manager, "deno@2.1.0");
         fs::write(root.join(".deno-version"), "2.9.9")?;
         let deno = Project::find(root, None)?;
         assert_eq!(deno.manager, "deno@2.9.9");

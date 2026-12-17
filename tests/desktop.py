@@ -84,7 +84,10 @@ def cycle(binary, base, system):
     assert (manifest.read_bytes(), source.read_bytes()) == original
 
     tools = {"bun": "1.4.5", "pnpm": "12.29.0"}
-    if not system:
+    if system:
+        deno = subprocess.check_output(["deno", "--version"], text=True).split()[1]
+        standalone(binary, base, env, "deno", deno)
+    else:
         tools["deno"] = "2.9.9"
     for name, version in tools.items():
         spec = f"{name}@{version}"
@@ -125,7 +128,22 @@ def standalone(binary, base, env, name, version):
     report = json.loads(launch("doctor", "--json"))
     assert report["installed_manager"] == f"{name}@{version}"
     assert report["installed_node"] == "none"
+    if name == "deno" and "JSLOOM_MANAGED_ONLY" not in env:
+        assert report["selected_manager"]["source"] == "external"
     assert not (project / "jsloom.lock").exists()
+    if name == "deno":
+        member = project / "packages" / "web app"
+        member.mkdir(parents=True)
+        config["workspace"] = ["./packages/*"]
+        (project / manifest).write_text(json.dumps(config))
+        (member / "deno.jsonc").write_text('{"tasks":{"local":"deno run app.ts"}}')
+        (member / "app.ts").write_text("console.log('member=' + Deno.version.deno);")
+        selected = ["-C", str(member)]
+        info = json.loads(launch(*selected, "info", "--json"))
+        assert Path(info["root"]) == project and Path(info["package"]) == member
+        assert f"member={version}" in launch(*selected, "run", "local").splitlines()
+        inherited = launch(*selected, "run", "--no-sync", "check")
+        assert f"runtime={version}" in inherited.splitlines()
 
 
 if __name__ == "__main__":

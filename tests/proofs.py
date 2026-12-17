@@ -335,6 +335,45 @@ def node_oracle(root):
     print("64 Node precedence and Git boundary cases matched")
 
 
+def deno_workspace_oracle(root):
+    workspace = root / "deno"
+    member = workspace / "packages/app"
+    member.mkdir(parents=True)
+    (workspace / ".git").mkdir()
+    (workspace / ".deno-version").write_text("2.9.9")
+    (member / "package.json").write_text('{"scripts":{"local":"echo local"}}')
+    env = dict(os.environ, JSLOOM_HOME=str(root / "deno-home"))
+    for listed, excluded, checkout, lock, hybrid in itertools.product(
+        (False, True), repeat=5
+    ):
+        patterns = ["packages/*"] if listed else ["examples/*"]
+        if excluded:
+            patterns.append("!packages/app")
+        config = {"workspace": patterns, "tasks": {"shared": "echo shared"}}
+        (workspace / "deno.json").write_text(json.dumps(config))
+        for present, filename in [
+            (checkout, ".git"),
+            (lock, "package-lock.json"),
+            (hybrid, "deno.json"),
+        ]:
+            path = member / filename
+            if present:
+                path.write_text("{}")
+            else:
+                path.unlink(missing_ok=True)
+        result = subprocess.check_output([JSL, "info", "--json"], cwd=member, env=env)
+        data = json.loads(result)
+        actual = Path(data["root"]), data["manager"], sorted(data["scripts"])
+        expected = (
+            (workspace, "deno@2.9.9", ["local", "shared"])
+            if listed and not (excluded or checkout or lock)
+            else (member, "npm", ["local"])
+        )
+        if actual != expected:
+            raise AssertionError((patterns, checkout, lock, hybrid, actual, expected))
+    print("32 Deno workspace ownership and task inheritance cases matched")
+
+
 if __name__ == "__main__":
     publication()
     with tempfile.TemporaryDirectory() as tmp:
@@ -342,3 +381,4 @@ if __name__ == "__main__":
         peer_oracle(Path(tmp))
         runtime_oracle(Path(tmp))
         node_oracle(Path(tmp))
+        deno_workspace_oracle(Path(tmp))
