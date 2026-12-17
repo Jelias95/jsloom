@@ -129,18 +129,43 @@ pub fn range(spec: &str) -> Result<node_semver::Range> {
     Ok(node_semver::Range::parse(spec)?)
 }
 
+pub(super) fn split_spec(text: &str) -> Result<(&str, &str)> {
+    let at = if let Some(scoped) = text.strip_prefix('@') {
+        scoped.find('@').map(|i| i + 1)
+    } else {
+        text.find('@')
+    };
+    let (name, spec) = match at {
+        Some(i) => (&text[..i], &text[i + 1..]),
+        None => (text, "*"),
+    };
+    ensure!(
+        valid_name(name) && !spec.is_empty(),
+        "invalid package specifier {text:?}"
+    );
+    Ok((name, spec))
+}
+
 pub(super) fn request<'a>(name: &'a str, spec: &'a str) -> Result<(&'a str, &'a str)> {
     let Some(alias) = spec.strip_prefix("npm:") else {
         return Ok((name, spec));
     };
-    let (real, range) = alias
-        .rsplit_once('@')
-        .context("expected npm:package@range")?;
     ensure!(
-        valid_name(real) && !range.is_empty(),
-        "invalid npm alias {spec}"
+        !alias.is_empty() && spec.len() <= 768,
+        "invalid npm alias {spec:?}"
     );
+    let (real, range) = split_spec(alias).with_context(|| format!("invalid npm alias {spec:?}"))?;
+    ensure!(!range.starts_with("npm:"), "invalid npm alias {spec:?}");
     Ok((real, range))
+}
+
+pub(super) fn exact_spec(name: &str, spec: &str, version: &str) -> Result<String> {
+    let (real, _) = request(name, spec)?;
+    Ok(if real == name {
+        version.into()
+    } else {
+        format!("npm:{real}@{version}")
+    })
 }
 
 pub(super) fn matches(name: &str, spec: &str, record: &Value) -> Result<bool> {

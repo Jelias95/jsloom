@@ -27,16 +27,19 @@ fn bun_preserves_scoped_nested_versions_and_rejects_ambiguous_paths() -> Result<
         .unwrap()
         .remove("@org/tool/@org/lib")
         .unwrap();
-    for key in [
-        "@org/tool//lib",
-        "@org/tool/../@org/lib",
-        "@org/tool/alias",
-        "@bad",
-    ] {
+    for key in ["@org/tool//lib", "@org/tool/../@org/lib", "@bad"] {
         raw["packages"][key] = entry.clone();
         assert!(bun::import(&encode(&raw)?).is_err(), "{key}");
         raw["packages"].as_object_mut().unwrap().remove(key);
     }
+    raw["packages"]["@org/tool/alias"] = entry;
+    let packages = bun::import(&encode(&raw)?)?;
+    assert!(graph::validate(&root, &packages).is_err());
+    raw["packages"]["@org/tool"][2]["dependencies"] = json!({"alias":"npm:@org/lib@2"});
+    let packages = bun::import(&encode(&raw)?)?;
+    graph::validate(&root, &packages)?;
+    let (_, alias) = graph::lookup(&packages, "node_modules/@org/tool", "alias").unwrap();
+    assert_eq!(alias["name"], "@org/lib");
     Ok(())
 }
 

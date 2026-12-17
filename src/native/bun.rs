@@ -86,21 +86,26 @@ pub(super) fn import(bytes: &[u8]) -> Result<Packages> {
             tuple.as_array().is_some_and(|a| a.len() == 4),
             "invalid Bun record {name}"
         );
-        let version = tuple[0]
-            .as_str()
-            .and_then(|s| s.strip_prefix(name))
-            .and_then(|s| s.strip_prefix('@'))
-            .context("unsupported aliased Bun package")?
-            .to_owned();
+        let identity = tuple[0].take();
+        let identity = identity.as_str().context("invalid Bun package identity")?;
+        let (real, version) = graph::split_spec(identity)
+            .with_context(|| format!("invalid Bun package identity for {name}"))?;
+        ensure!(
+            node_semver::Version::parse(version)?.to_string() == version,
+            "unsupported Bun version for {name}"
+        );
         ensure!(
             tuple[1] == "" && tuple[2].is_object() && tuple[2].get("name").is_none(),
             "unsupported Bun package {name}"
         );
         let mut record = tuple[2].take();
         bun_peers(&mut record)?;
-        record["resolved"] = store::url(name, &version).into();
+        record["resolved"] = store::url(real, version).into();
         record["version"] = version.into();
         record["integrity"] = tuple[3].take();
+        if real != name {
+            record["name"] = real.into();
+        }
         packages.insert(path, record);
     }
     Ok(packages)

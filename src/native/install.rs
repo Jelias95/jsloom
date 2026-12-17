@@ -27,15 +27,10 @@ fn edit(root: &Path, data: &mut Value, edit: Edit<'_>) -> Result<()> {
         {
             local = super::local::add_spec(root, item)?;
             (local.0.as_str(), local.1.as_str())
-        } else if let Some((name, _)) = item
-            .split_once("@npm:")
-            .or_else(|| item.split_once("@file:"))
-        {
-            (name, &item[name.len() + 1..])
+        } else if section.is_some() {
+            graph::split_spec(item)?
         } else {
-            item.rsplit_once('@')
-                .filter(|(n, _)| !n.is_empty())
-                .unwrap_or((item, "*"))
+            (item.as_str(), "*")
         };
         ensure!(
             graph::valid_name(name) && !spec.is_empty(),
