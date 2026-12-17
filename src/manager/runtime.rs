@@ -93,6 +93,8 @@ impl<'a> Request<'a> {
                 continue;
             };
             if self.range.satisfies(&version)
+                && (label == self.version
+                    || Range::parse(label).is_ok_and(|range| range.satisfies(&version)))
                 && best.as_ref().is_none_or(|(v, _)| version > *v)
                 && executable(&bin, self.name).is_file()
             {
@@ -377,6 +379,27 @@ fn unpack(archive: &Path, bin: &Path, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broad_request_rejects_mislabeled_cached_versions() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let request = Request::parse("deno@2")?;
+        let bin = home
+            .path()
+            .join("runtimes")
+            .join(Request::parse("deno@2.9.9")?.key())
+            .join("node_modules/.bin");
+        fs::create_dir_all(&bin)?;
+        fs::write(
+            bin.join("deno").with_extension(env::consts::EXE_EXTENSION),
+            b"",
+        )?;
+        fs::write(bin.join(".jsloom-version"), "2.9.8")?;
+        assert!(request.installed(home.path()).is_none());
+        fs::write(bin.join(".jsloom-version"), "2.9.9")?;
+        assert_eq!(request.installed(home.path()).unwrap().id, "deno@2.9.9");
+        Ok(())
+    }
 
     #[test]
     fn verified_runtime_cannot_be_substituted_for_different_integrity() -> Result<()> {

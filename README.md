@@ -349,7 +349,7 @@ Integration tests need Git, Python 3 and a real Node distribution with npm. The 
 
 `python tests/desktop.py /path/to/jsl` exercises managed Node, shims, npm, migration, offline installs, hardlink cleanup, script arguments, package executables, sleep and rollback in a temporary project. It also launches provisioned Bun, pnpm and Deno. The Alpine job passes `--system-node` to borrow Node and skip glibc-only Deno.
 
-For the same targeted mutation check as CI, install [cargo-mutants](https://github.com/sourcefrog/cargo-mutants) 27.1.0 and run `bash tests/mutations.sh` on Linux. It mutates initialization choices, dependency lookup, platform selection, name validation and Bun lock import, then runs the Rust tests. Inspect surviving changes in `mutants.out/` and add a behavioral assertion or simplify redundant code. The gate covers these decisions, not every branch in the CLI.
+For the same targeted mutation check as CI, install [cargo-mutants](https://github.com/sourcefrog/cargo-mutants) 27.1.0 and run `bash tests/mutations.sh` on Linux. It mutates initialization choices, Node version selection, dependency lookup, platform selection, name validation and Bun lock import, then runs the Rust tests. Inspect surviving changes in `mutants.out/` and add a behavioral assertion or simplify redundant code. The gate covers these decisions, not every branch in the CLI.
 
 `bench/launch.py` reports warm launch median and p95. Linux x64 release CI checks the median direct runner against Node and npm on the same runner. `bench/resolve.py` measures a native `add` in fresh homes with empty caches and rejects comparisons if the lock bytes differ. Use exact package versions; network latency is included.
 
