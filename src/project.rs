@@ -123,7 +123,7 @@ pub fn nearest(start: &Path) -> Option<&Path> {
     None
 }
 
-fn read_pin(dir: &Path, file: &str) -> Result<Option<String>> {
+fn pin_text(dir: &Path, file: &str) -> Result<Option<String>> {
     let path = dir.join(file);
     match fs::metadata(&path) {
         Ok(meta) => ensure!(
@@ -134,7 +134,13 @@ fn read_pin(dir: &Path, file: &str) -> Result<Option<String>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     }
-    let text = fs::read_to_string(&path)?;
+    Ok(Some(fs::read_to_string(path)?))
+}
+
+fn read_pin(dir: &Path, file: &str) -> Result<Option<String>> {
+    let Some(text) = pin_text(dir, file)? else {
+        return Ok(None);
+    };
     let value = text
         .lines()
         .map(|line| line.split('#').next().unwrap_or_default().trim())
@@ -171,7 +177,7 @@ pub fn runtime_spec(dir: &Path, name: &str) -> Result<String> {
 fn deno_spec(dir: &Path) -> Result<String> {
     let value = match read_pin(dir, ".deno-version")? {
         Some(version) => version,
-        None => match read_pin(dir, ".dvmrc")? {
+        None => match pin_text(dir, ".dvmrc")? {
             Some(text) => dvm_pin(&text)
                 .with_context(|| format!("no Deno version in {}", dir.join(".dvmrc").display()))?,
             None => return Ok(DENO_DEFAULT.into()),
@@ -624,7 +630,8 @@ mod tests {
             root.join("deno.json"),
             r#"{"tasks":{"all":{"dependencies":["test"]},"test":"deno test"}}"#,
         )?;
-        fs::write(root.join(".dvmrc"), "deno_version=2.1.0")?;
+        fs::write(root.join(".dvmrc"), "other=ignored\ndeno_version=2.1.0")?;
+        assert_eq!(Project::find(root, None)?.manager, "deno@2.1.0");
         fs::write(root.join(".deno-version"), "2.9.9")?;
         let deno = Project::find(root, None)?;
         assert_eq!(deno.manager, "deno@2.9.9");
