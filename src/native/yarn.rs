@@ -61,12 +61,13 @@ fn parse(text: &str) -> Result<BTreeMap<String, Value>> {
         }
         for selector in selectors.split(", ") {
             let selector = token(selector)?;
-            let (name, spec) = selector.rsplit_once('@').context("invalid Yarn selector")?;
+            let (name, spec) = graph::split_spec(&selector)?;
+            let (real, range) = graph::request(name, spec)?;
             ensure!(
-                graph::valid_name(name) && graph::satisfies(spec, &record)?,
+                graph::satisfies(range, &record)?,
                 "invalid Yarn resolution for {selector}"
             );
-            let url = store::url(name, graph::version(&record)?);
+            let url = store::url(real, graph::version(&record)?);
             let raw = record["resolved"]
                 .as_str()
                 .context("missing Yarn URL")?
@@ -77,9 +78,13 @@ fn parse(text: &str) -> Result<BTreeMap<String, Value>> {
                 raw == url || raw == url.replace("registry.npmjs.org/", "registry.yarnpkg.com/"),
                 "non-registry Yarn source for {selector}"
             );
-            record["resolved"] = url.into();
+            let mut resolved = record.clone();
+            resolved["resolved"] = url.into();
+            if name != real {
+                resolved["name"] = real.into();
+            }
             ensure!(
-                records.insert(selector, record.clone()).is_none(),
+                records.insert(selector, resolved).is_none(),
                 "duplicate Yarn selector"
             );
         }
@@ -95,12 +100,12 @@ pub fn import(bytes: &[u8], manifest: &Value) -> Result<Packages> {
         for group in graph::GROUPS {
             if let Some(edges) = record.get_mut(group).and_then(Value::as_object_mut) {
                 for (name, spec) in edges {
-                    let selector =
-                        format!("{name}@{}", spec.as_str().context("invalid Yarn range")?);
+                    let range = spec.as_str().context("invalid Yarn range")?;
+                    let selector = format!("{name}@{range}");
                     let resolved = records
                         .get(&selector)
                         .with_context(|| format!("missing Yarn selector {selector}"))?;
-                    *spec = resolved["version"].clone();
+                    *spec = graph::exact_spec(name, range, graph::version(resolved)?)?.into();
                     used.insert(selector);
                 }
             }
@@ -110,8 +115,9 @@ pub fn import(bytes: &[u8], manifest: &Value) -> Result<Packages> {
     let mut root = graph::root_record(manifest)?;
     pin(&mut root)?;
     for (selector, record) in &records {
-        let name = selector.rsplit_once('@').unwrap().0;
-        let key = format!("{name}@{}", graph::version(record)?);
+        let (name, spec) = graph::split_spec(selector)?;
+        let exact_spec = graph::exact_spec(name, spec, graph::version(record)?)?;
+        let key = format!("{name}@{exact_spec}");
         let mut exact = record.clone();
         pin(&mut exact)?;
         match pinned.entry(key) {

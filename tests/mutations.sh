@@ -2,8 +2,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 cargo mutants --no-times --timeout 20 -j "${MUTATION_JOBS:-2}" -C --locked \
-  -f src/native/graph.rs -f src/native/bun.rs \
-  --re 'valid_name|same_inputs|supported|bun_peers|location|lookup|satisfies|matches| in dependencies'
+  -f src/native/graph.rs -f src/native/bun.rs -f src/cli/setup.rs -f src/node.rs \
+  --re 'valid_name|same_inputs|supported|bun_peers|location|lookup|satisfies|matches| in dependencies|init_manager| in highest$'
 python3 - <<'PY'
 import json
 from pathlib import Path

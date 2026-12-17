@@ -10,11 +10,11 @@ const HELP: &str = "\
 {usage-heading} {usage}
 
 Start here:
-  jsl info           Check the project, Node version and package manager
-  jsl run            List package scripts
+  jsl info           Check the project, runtime and dependency manager
+  jsl run            List scripts or tasks
   jsl run dev        Install if needed and run the dev script
   jsl add zod        Add a dependency
-  jsl init --native  Start a new project using JSLoom's installer
+  jsl init           Start a project (Node by default, or bun / deno)
 
 Commands:
   Project       info  run  exec  node  doctor  init
@@ -35,8 +35,8 @@ pub struct Cli {
     /// Select a project directory.
     #[arg(short = 'C', long, global = true)]
     pub directory: Option<PathBuf>,
-    /// If unpinned: npm, pnpm, yarn, bun or jsloom.
-    #[arg(long, global = true, hide_possible_values = true, value_parser = ["npm", "pnpm", "yarn", "bun", "jsloom"])]
+    /// If unpinned: npm, pnpm, yarn, bun, deno or jsloom.
+    #[arg(long, global = true, hide_possible_values = true, value_parser = ["npm", "pnpm", "yarn", "bun", "deno", "jsloom"])]
     pub manager: Option<String>,
     #[command(subcommand)]
     pub action: Option<Action>,
@@ -93,8 +93,11 @@ pub enum Action {
         #[arg(long)]
         apply: bool,
     },
-    /// Initialize with pnpm (default), a selected manager or the native backend.
+    /// Start a project with Node and JSLoom, Bun or Deno.
     Init {
+        /// Use the selected ecosystem's own project files.
+        #[arg(value_parser = ["node", "bun", "deno"])]
+        runtime: Option<String>,
         /// Create package.json and jsloom.lock without a package manager.
         #[arg(long)]
         native: bool,
@@ -168,9 +171,9 @@ pub enum Action {
         /// Tool and version, e.g. node@22 or pnpm@10.
         spec: String,
     },
-    /// Resolve node@<version> and write an exact .node-version.
+    /// Write an exact .node-version, .bun-version or .deno-version.
     Pin {
-        /// Node release or range, e.g. node@22.
+        /// Runtime and version, e.g. node@22, bun@1 or deno@2.
         spec: String,
     },
     /// Show project selection without downloading or running code.
@@ -204,7 +207,7 @@ pub enum Action {
         #[arg(long, value_name = "PACKAGE@VERSION|root")]
         allow_build: Vec<String>,
     },
-    /// List scripts, or install dependencies if needed and run a script.
+    /// List scripts or tasks, or install dependencies if needed and run one.
     #[command(
         after_help = "Examples:\n  jsl run                     List scripts without installing\n  jsl run test -- --watch     Pass --watch to the test script\n  jsl run --no-sync test      Run only if already set up\n\nPut JSLoom options before the script name."
     )]
@@ -214,14 +217,14 @@ pub enum Action {
         /// Skip manager startup for simple Node scripts and local binaries.
         #[arg(long, requires = "script")]
         direct: bool,
-        /// Package script to run. Omit to list scripts.
+        /// Package script or Deno task. Omit to list names.
         #[arg(required_if_eq("prepare", "true"))]
         script: Option<String>,
         /// Arguments forwarded to the script.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
-    /// Run an installed project binary. Use 'jsl x' to fetch a standalone package.
+    /// Run a project binary or the project's Bun or Deno runtime.
     Exec {
         #[command(flatten)]
         options: LaunchOptions,

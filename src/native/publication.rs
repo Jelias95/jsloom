@@ -100,10 +100,8 @@ impl Change {
             .with_context(|| format!("moving {} into {}", self.name, to.display()))
     }
 
-    /// Windows has no atomic exchange. An existing entry is first renamed
-    /// aside into the staging directory, then the staged entry takes its
-    /// place. Both steps are idempotent through the journal: a crash between
-    /// them leaves the backup and the staged entry, which rollback restores.
+    // Windows lacks atomic exchange. The journal must recognize the gap
+    // between parking the old entry and publishing its replacement.
     #[cfg(windows)]
     fn apply(&self, from: &Path, to: &Path) -> Result<()> {
         let source = from.join(&self.name);
@@ -126,12 +124,8 @@ impl Change {
                     self.name,
                     from.display()
                 );
-                // First move: the live entry leaves its name.
                 fs::rename(&destination, &backup)
                     .with_context(|| format!("backing up {} in {}", self.name, from.display()))?;
-                // Second move: the staged entry takes the name. If this is
-                // interrupted, rollback sees a missing live entry and the
-                // backup, and puts the backup back.
                 fs::rename(&source, &destination)
                     .with_context(|| format!("moving {} into {}", self.name, to.display()))
             }
@@ -173,22 +167,17 @@ impl Change {
         self.apply(root, stage)
     }
 
-    /// Undo an applied or half-applied Windows change. Moving the new entry
-    /// back into the stage first keeps every intermediate state recognisable:
-    /// after the first rename only the backup is left, which the next attempt
-    /// restores.
+    // Restore the staging layout first so rollback itself can resume after a crash.
     #[cfg(windows)]
     fn revert(&self, root: &Path, stage: &Path) -> Result<()> {
         let live = root.join(&self.name);
         let staged = stage.join(&self.name);
         let backup = backup_path(stage, &self.name);
         if self.old.is_none() {
-            // Only the second move happened; send the new entry back.
             return fs::rename(&live, &staged)
                 .with_context(|| format!("restoring staged {}", self.name));
         }
         if live.symlink_metadata().is_ok() {
-            // Both moves happened: park the new entry back in the stage.
             ensure!(
                 staged.symlink_metadata().is_err(),
                 "staged {} is present beside the live copy; inspect {}",
@@ -260,9 +249,7 @@ impl Journal {
         Ok(journal)
     }
 
-    /// Classify every change and validate the whole sequence before touching
-    /// anything, so a rollback either restores a consistent prior install or
-    /// refuses without a partial mutation.
+    // Reject an inconsistent journal before the first rename.
     fn rollback(&self, root: &Path, db: &Registry) -> Result<()> {
         ensure!(
             self.stage.parent() == Some(root)
@@ -451,8 +438,6 @@ mod tests {
         Ok(())
     }
 
-    /// A Windows install can be killed between its two renames. Every such
-    /// interruption point must be recoverable from the journal.
     #[cfg(windows)]
     #[test]
     fn recovers_windows_two_move_interruptions() -> Result<()> {
@@ -467,7 +452,6 @@ mod tests {
                         change.apply(&journal.stage, root)?;
                     }
                     if interrupted && count < FILES.len() {
-                        // Stop after the first of the two moves.
                         let change = &journal.changes[count];
                         if change.old.is_some() {
                             let live = root.join(&change.name);

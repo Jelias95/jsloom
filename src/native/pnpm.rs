@@ -23,6 +23,15 @@ fn exact<'a>(snapshots: &Snapshots<'_>, name: &str, reference: &'a str) -> Resul
     Ok(version)
 }
 
+fn dependency(snapshots: &Snapshots<'_>, name: &str, reference: &str) -> Result<Value> {
+    if base(reference).contains('@') {
+        let (real, version) = graph::split_spec(reference)?;
+        let version = exact(snapshots, real, version)?;
+        return Ok(format!("npm:{real}@{version}").into());
+    }
+    Ok(exact(snapshots, name, reference)?.into())
+}
+
 // A peer can itself be peer-qualified, e.g. (react-dom@18.3.1(react@18.3.1)).
 fn context(id: &str) -> Result<BTreeMap<&str, &str>> {
     let mut peers = BTreeMap::new();
@@ -56,9 +65,12 @@ fn context(id: &str) -> Result<BTreeMap<&str, &str>> {
 
 fn validate_context(packages: &Packages, snapshots: &Snapshots<'_>, lock: &Value) -> Result<()> {
     for (path, record) in packages.iter().filter(|(p, _)| !p.is_empty()) {
-        let id = format!("{}@{}", graph::name(path)?, graph::version(record)?);
-        let full = snapshots[id.as_str()];
-        let snapshot = &lock["snapshots"][full];
+        let name = record["name"].as_str().unwrap_or(graph::name(path)?);
+        let id = format!("{name}@{}", graph::version(record)?);
+        let full = snapshots
+            .get(id.as_str())
+            .context("unknown pnpm snapshot")?;
+        let snapshot = &lock["snapshots"][*full];
         let mut peers = context(full)?;
         let mut check = |name: &str, direct: bool| -> Result<()> {
             let pinned = peers.remove(name);
@@ -152,7 +164,7 @@ pub fn import(bytes: &[u8], manifest: &Value) -> Result<Packages> {
                     "{name} out of sync with pnpm lock"
                 );
                 let reference = dep["version"].as_str().context("missing pnpm version")?;
-                pinned[group][name] = exact(&snapshots, name, reference)?.into();
+                pinned[group][name] = dependency(&snapshots, name, reference)?;
                 for (peer, reference) in context(reference)? {
                     let version = exact(&snapshots, peer, reference)?;
                     ensure!(
@@ -176,14 +188,18 @@ pub fn import(bytes: &[u8], manifest: &Value) -> Result<Packages> {
         }
     }
     let mut used = BTreeSet::new();
-    let mut packages = resolve::tree(&pinned, |_, name, version| {
+    let mut packages = resolve::tree(&pinned, |_, alias, spec| {
+        let (name, version) = graph::request(alias, spec)?;
         ensure!(
             node_semver::Version::parse(version)?.to_string() == version,
             "unsupported pnpm snapshot {name}@{version}"
         );
         let id = format!("{name}@{version}");
         let pkg = &lock["packages"][&id];
-        let snapshot = &lock["snapshots"][snapshots[id.as_str()]];
+        let full = snapshots
+            .get(id.as_str())
+            .context("unknown pnpm snapshot")?;
+        let snapshot = &lock["snapshots"][*full];
         ensure!(
             snapshot.is_object() && pkg.is_object(),
             "missing pnpm snapshot {id}"
@@ -195,6 +211,9 @@ pub fn import(bytes: &[u8], manifest: &Value) -> Result<Packages> {
         );
         used.insert(id);
         let mut record = json!({"version":version,"resolved":super::store::url(name,version),"integrity":pkg["resolution"]["integrity"]});
+        if name != alias {
+            record["name"] = name.into();
+        }
         for key in [
             "os",
             "cpu",
@@ -210,12 +229,11 @@ pub fn import(bytes: &[u8], manifest: &Value) -> Result<Packages> {
         for group in ["dependencies", "optionalDependencies"] {
             if let Some(edges) = snapshot.get(group) {
                 for (dep, reference) in edges.as_object().context("invalid pnpm dependencies")? {
-                    record[group][dep] = exact(
+                    record[group][dep] = dependency(
                         &snapshots,
                         dep,
                         reference.as_str().context("invalid pnpm reference")?,
-                    )?
-                    .into();
+                    )?;
                 }
             }
         }

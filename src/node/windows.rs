@@ -44,7 +44,8 @@ fn candidates() -> Vec<PathBuf> {
 
 // Windows Node archives don't ship node_version.h. Probe only complete installs
 // under known roots, never PATH, and cache by executable identity and write time.
-fn inspect(home: &Path, bin: &Path) -> Option<(Version, Option<String>)> {
+// Read-only callers reuse the cache instead of running `node.exe`.
+fn inspect(home: &Path, bin: &Path, probe: bool) -> Option<(Version, Option<String>)> {
     if !bin
         .symlink_metadata()
         .is_ok_and(|m| crate::platform::directory(&m))
@@ -76,6 +77,9 @@ fn inspect(home: &Path, bin: &Path) -> Option<(Version, Option<String>)> {
     {
         return Some(info);
     }
+    if !probe {
+        return None;
+    }
     let output = Command::new(exe)
         .current_dir(bin)
         .env_remove("NODE_OPTIONS")
@@ -96,16 +100,19 @@ fn inspect(home: &Path, bin: &Path) -> Option<(Version, Option<String>)> {
     Some(info)
 }
 
-pub(super) fn resolve(home: &Path, spec: &Spec) -> Option<Node> {
+pub(super) fn resolve_versioned(home: &Path, spec: &Spec, probe: bool) -> Option<(Version, Node)> {
     candidates()
         .into_iter()
         .filter_map(|bin| {
-            let (version, lts) = inspect(home, &bin)?;
+            let (version, lts) = inspect(home, &bin, probe)?;
             accepts(spec, &version, lts.as_deref()).then_some((version, bin))
         })
         .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(version, bin)| Node {
-            version: version.to_string(),
-            bin,
+        .map(|(version, bin)| {
+            let node = Node {
+                version: version.to_string(),
+                bin,
+            };
+            (version, node)
         })
 }

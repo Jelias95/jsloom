@@ -26,19 +26,22 @@ fn collect_at(home: &Path, db: &Registry, apply: bool, now: SystemTime) -> Resul
         ) {
             continue;
         }
-        if !item.node.is_empty() {
+        if item.runtime == "node" && !item.node.is_empty() {
             node_specs.insert(item.node.clone());
         }
         if !item.manager.is_empty() {
             manager_specs.insert(item.manager.clone());
         }
-        if let Some(version) = &item.installed_node {
+        if item.runtime == "node"
+            && let Some(version) = &item.installed_node
+        {
             installed_nodes.insert(version.clone());
         }
         if let Some(spec) = &item.installed_manager {
             manager_specs.insert(spec.clone());
         }
-        bun_live |= item.manager.starts_with("bun@")
+        let manager = item.manager.as_str();
+        bun_live |= manager.starts_with("bun@")
             || item
                 .installed_manager
                 .as_deref()
@@ -804,6 +807,25 @@ mod tests {
         fs::write(bun.join("blob"), b"blob")?;
         collect_at(other.path(), &Registry::open(other.path())?, true, future())?;
         assert!(!bun.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_projects_do_not_keep_node_specs_alive() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        node_runtime(home.path(), "20.11.0", None);
+        node_runtime(home.path(), "22.9.0", Some("Jod"));
+        let project = project(home.path(), "standalone", None);
+        fs::write(
+            project.join("package.json"),
+            r#"{"packageManager":"bun@1.2.0"}"#,
+        )?;
+
+        let db = Registry::open(home.path())?;
+        db.record(&project, "none", "bun@1.2.0", "stamp")?;
+        collect_at(home.path(), &db, true, future())?;
+        assert!(!home.path().join("runtimes/node/20.11.0").exists());
+        assert!(home.path().join("runtimes/node/22.9.0").is_dir());
         Ok(())
     }
 }

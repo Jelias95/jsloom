@@ -1,4 +1,4 @@
-use crate::project::root_for;
+use crate::project::{has_manifest, root_for};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
@@ -154,11 +154,7 @@ fn walk(
 }
 
 fn add(roots: &mut BTreeSet<PathBuf>, dir: &Path) {
-    if !dir
-        .join("package.json")
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_file())
-    {
+    if !has_manifest(dir) {
         return;
     }
     let root = root_for(dir).unwrap_or_else(|_| dir.to_path_buf());

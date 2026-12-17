@@ -181,6 +181,51 @@ class ManagerCycle(ProjectCase):
         self.assertEqual(output.stdout.strip(), "7.0.0 5.0.0 6.0.0")
         self.assertIn("legacy 5.0.0 ->", self.jsl("outdated", code=1).stdout)
 
+    def test_alias_identity_survives_real_lock_and_offline_install(self):
+        manifest = {
+            "private": True,
+            "dependencies": {
+                "legacy": "npm:is-number@5.0.0",
+                "is-number": "7.0.0",
+                "codec": "npm:@jridgewell/sourcemap-codec@1.5.5",
+            },
+        }
+        self.manifest.write_text(json.dumps(manifest))
+        self.command(self.app, self.manager, "install", "--ignore-scripts")
+        original = self.source.read_bytes()
+        consumer = (
+            "const assert=require('node:assert/strict');"
+            "assert.equal(require('legacy/package.json').name,'is-number');"
+            "assert.equal(require('legacy/package.json').version,'5.0.0');"
+            "assert.equal(require('is-number/package.json').version,'7.0.0');"
+            "assert.equal(require('codec').encode([[[0]]]),'A');"
+        )
+        self.command(self.app, "node", "-e", consumer)
+        self.modules.rename(self.base / "original")
+        self.jsl("migrate", "--verify")
+        self.jsl("sync", "--offline")
+        self.command(self.app, "node", "-e", consumer)
+        self.assertEqual(self.source.read_bytes(), original)
+        self.jsl("remove", "legacy")
+        self.assertFalse((self.modules / "legacy").exists())
+        self.assertTrue((self.modules / "is-number").is_dir())
+
+    def test_bun_manager_preserves_node_for_node_projects(self):
+        if self.manager != "bun":
+            self.skipTest("Bun running a Node script")
+        self.manifest.unlink()
+        self.jsl("init", "node", "--manager", "bun")
+        data = json.loads(self.manifest.read_text())
+        self.assertTrue(data["packageManager"].startswith("bun@"))
+        data["scripts"]["version"] = "node -p process.versions.node"
+        self.manifest.write_text(json.dumps(data))
+        self.assertIn(self.version, self.jsl("run", "version").stdout.splitlines())
+        report = self.jsl_json("doctor")
+        self.assertEqual(report["runtime"], "node")
+        self.assertEqual(report["installed_node"], self.version)
+        self.assertTrue(report["installed_manager"].startswith("bun@"))
+        self.assertFalse(self.lock.exists())
+
     def test_cycle(self):
         self.install(self.manager, self.app)
         self.assertFalse((self.app / "postinstall-ran").exists())

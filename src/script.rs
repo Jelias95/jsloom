@@ -17,7 +17,6 @@ pub fn run(
     let post = format!("post{script}");
     let single = !project.scripts[&pre].is_string() && !project.scripts[&post].is_string();
     let direct = single
-        && node.version != "none"
         && literal(body)
         && !project.root.join(".pnp.cjs").try_exists()?
         && !project.root.join(".pnp.js").try_exists()?;
@@ -40,7 +39,7 @@ pub fn run(
         cmd.args(words).args(args);
         cmd
     } else if let Some(pm) = manager {
-        return pm.run(home, node, &project.package, script, args);
+        return pm.run(home, Some(node), &project.package, script, args);
     } else {
         #[cfg(windows)]
         {

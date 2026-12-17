@@ -179,8 +179,12 @@ pub(super) fn solve(
             "peer constraints do not converge; pin the host explicitly"
         );
         let mut effective = root.clone();
-        for name in peers.keys().filter(|n| !direct.contains_key(n.as_str())) {
-            effective["dependencies"][name] = "*".into();
+        for (name, ranges) in peers
+            .iter()
+            .filter(|(n, _)| !direct.contains_key(n.as_str()))
+        {
+            let spec = ranges.iter().next().context("empty peer constraints")?;
+            effective["dependencies"][name] = spec.as_str().into();
         }
         let mut packages = walk(&effective, |edges| {
             let mut pending = BTreeMap::<_, Vec<_>>::new();
@@ -200,7 +204,11 @@ pub(super) fn solve(
                     && let Some(ranges) = peers.get(name)
                 {
                     for peer in ranges {
-                        constraints.push(graph::range(peer)?);
+                        let (target, constraint) = graph::request(name, peer)?;
+                        ensure!(target == real, "incompatible peer identity for {name}");
+                        if peer != spec {
+                            constraints.push(graph::range(constraint)?);
+                        }
                     }
                 }
                 if let Some((_, locked)) = graph::lookup(previous, path, name)
