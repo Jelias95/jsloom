@@ -304,9 +304,41 @@ def runtime_oracle(root):
     print(f"{checked} manager selections matched Z3")
 
 
+def node_oracle(root):
+    repo = root / "repo"
+    package = repo / "app"
+    package.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    (root / ".node-version").write_text("12")
+    env = dict(os.environ, JSLOOM_HOME=str(root / "pin-home"))
+    choices = ["24", "22", "20", "18", "16", "14", "lts/*"]
+    files = [package / ".node-version", package / ".nvmrc", repo / ".node-version"]
+    for flags in itertools.product((True, False), repeat=6):
+        manifest = {}
+        if flags[0]:
+            manifest["devEngines"] = {"runtime": {"name": "node", "version": "24"}}
+        if flags[3]:
+            manifest["volta"] = {"node": "18"}
+        if flags[5]:
+            manifest["engines"] = {"node": "14"}
+        for index, file in zip((1, 2, 4), files, strict=True):
+            if flags[index]:
+                file.write_text(choices[index])
+            else:
+                file.unlink(missing_ok=True)
+        (package / "package.json").write_text(json.dumps(manifest))
+        result = subprocess.check_output([JSL, "info", "--json"], cwd=package, env=env)
+        actual = json.loads(result)["node"]
+        expected = choices[(*flags, True).index(True)]
+        if actual != expected:
+            raise AssertionError((flags, actual, expected))
+    print("64 Node precedence and Git boundary cases matched")
+
+
 if __name__ == "__main__":
     publication()
     with tempfile.TemporaryDirectory() as tmp:
         migration_oracle(Path(tmp))
         peer_oracle(Path(tmp))
         runtime_oracle(Path(tmp))
+        node_oracle(Path(tmp))
