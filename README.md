@@ -195,7 +195,9 @@ JSLoom chooses the highest compatible **local** Node across managed, fnm, nvm an
 
 If the selected Node already bundles the exact pinned npm version, JSLoom uses it directly. A checksum pin still requires separate verification.
 
-**Bun and Deno:** JSLoom can download the official platform binaries directly, verifying SHA-512 without invoking Node or npm. It can also reuse compatible tools under `$BUN_INSTALL/bin` or `~/.bun/bin` and `$DENO_INSTALL/bin` or `~/.deno/bin`. Bun honors `.bun-version` and explicit Node requirements. Deno reads `.deno-version` before `.dvmrc`; managed Deno on Linux requires glibc. Inspection uses cached binary identities rather than executing tools. This also applies to borrowed Node on Windows.
+**Bun and Deno:** JSLoom downloads official platform binaries and verifies SHA-512 without invoking Node or npm. It can also reuse compatible tools under `$BUN_INSTALL/bin` or `~/.bun/bin` and `$DENO_INSTALL/bin` or `~/.deno/bin`. Bun honors `.bun-version` and explicit Node requirements. Deno reads `.deno-version` before `.dvmrc`. Inspection uses cached binary identities rather than executing tools. This also applies to borrowed Node on Windows.
+
+**Deno on Alpine:** install the distribution package with `apk add deno`, then use `jsl init deno` or open an existing project. JSLoom checks the installed version against the workspace pin. The upstream Linux download used by `jsl install deno@2` requires glibc, so on musl use the system runtime, not `JSLOOM_MANAGED_ONLY=1`.
 
 `deno.json` and `deno.jsonc` work without `package.json`. A Node manager pin or lock keeps the Node/Bun workflow. Otherwise an explicit Deno workspace selects Deno, including its package-only members. In standalone mixed projects, package scripts take precedence over automatic Deno detection. Use `--manager deno` to select Deno explicitly where no manager is pinned. Use `sync` and `run`, not native migration or `prepare`. `jsl node`, `jsl x` and `jsl tool` explicitly request Node even in a Deno or Bun project.
 
@@ -363,7 +365,7 @@ python3 -B bench/resolve.py --binary "$JSLOOM_BIN" --baseline /path/to/older/jsl
 
 Integration tests need Git, Python 3 and a real Node distribution with npm. The [migration matrix](tests/managers.py) additionally needs network access and the selected tools on `PATH`; see the [CI workflow](.github/workflows/ci.yml) for versions.
 
-`python tests/desktop.py /path/to/jsl` exercises managed Node, shims, npm, migration, offline installs, hardlink cleanup, script arguments, package executables, sleep and rollback in a temporary project. It also launches provisioned Bun, pnpm and Deno. The Alpine job passes `--system-node` to borrow Node and skip glibc-only Deno.
+`python tests/desktop.py /path/to/jsl` exercises managed Node, shims, npm, migration, offline installs, hardlink cleanup, script arguments, package executables, sleep and rollback in a temporary project. It also launches Bun, pnpm and Deno and checks local and inherited Deno tasks from a workspace member. Alpine jobs use `--system-node` to borrow Node and Deno.
 
 For the same targeted mutation check as CI, install [cargo-mutants](https://github.com/sourcefrog/cargo-mutants) 27.1.0 and run `bash tests/mutations.sh` on Linux. It mutates initialization choices, Node version selection, dependency lookup, platform selection, name validation and Bun lock import, then runs the Rust tests. Inspect surviving changes in `mutants.out/` and add a behavioral assertion or simplify redundant code. The gate covers these decisions, not every branch in the CLI.
 
@@ -375,7 +377,7 @@ For first-install timings, run `python3 -B bench/first.py /path/to/npm-project -
 
 **Code map:** [CLI options](src/cli.rs) · [dispatch](src/main.rs) · [setup](src/cli/setup.rs) · [reports](src/cli/report.rs) · [project selection](src/project.rs) · [launch and sync policy](src/backend.rs) · [compatibility](src/manager.rs) · [native installer](src/native/install.rs) · [hook policy](src/native/hooks.rs) · [recovery](src/native/publication.rs) · [registry](src/registry.rs) · [inventory and health](src/registry/inventory.rs)
 
-The [lease model](tests/model.py) explores 419 reachable states with concurrent launchers, an editor, a disposable process tree and garbage collection. Removing the preparation gate or lease inheritance must produce counterexamples. [Z3 checks](tests/proofs.py) cover file exchange and recovery invariants, compare the CLI against 144 peer graphs, 360 migration cases and 125 manager selections, and detect the removal of each of six migration guards. A separate exhaustive check exercises 64 combinations of Node pins and Git boundaries.
+The [lease model](tests/model.py) explores 419 reachable states with concurrent launchers, an editor, a disposable process tree and garbage collection. Removing the preparation gate or lease inheritance must produce counterexamples. [Z3 checks](tests/proofs.py) cover file exchange and recovery invariants, compare the CLI against 144 peer graphs, 360 migration cases and 125 manager selections, and detect the removal of each of six migration guards. Separate exhaustive checks exercise 64 combinations of Node pins and Git boundaries and 32 combinations of Deno membership, task inheritance and checkout boundaries.
 
 These are bounded models and differential tests, not a proof of the entire implementation. They assume atomic filesystem operations, SQLite transactions and kernel locks. The [native integration suite](tests/native.py) also kills a live installer after publication and checks recovery of the previous files and dependency tree.
 
