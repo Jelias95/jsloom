@@ -137,8 +137,8 @@ fn run() -> Result<ExitCode> {
             let mut names = project.script_names().peekable();
             if names.peek().is_none() {
                 eprintln!(
-                    "No scripts defined in {}",
-                    project.package.join("package.json").display()
+                    "No scripts or tasks defined in {}",
+                    project.package.display()
                 );
             }
             for name in names {
@@ -198,20 +198,10 @@ fn run() -> Result<ExitCode> {
             isolate::collect(&home, *apply)?;
             db.clean(true, None, *apply)?;
         }
-        Action::Init { native } => {
-            ensure!(
-                !native || preferred.is_none_or(|m| m == native::NAME),
-                "conflicting manager choices"
-            );
-            setup::init(
-                &home,
-                &cwd,
-                if *native {
-                    Some(native::NAME)
-                } else {
-                    preferred
-                },
-            )?;
+        Action::Init { native, runtime } => {
+            let plan = setup::init_manager(runtime.as_deref(), preferred, *native)?;
+            let _guard = project_lock(&home, &cwd)?;
+            setup::init(&home, &cwd, plan)?;
         }
         Action::Migrate {
             dry_run,
@@ -220,6 +210,7 @@ fn run() -> Result<ExitCode> {
             json,
         } => {
             let project = find()?;
+            ensure!(!project.is_deno(), "Deno projects keep their own lockfiles");
             let db = registry()?;
             let _guard = project_lock(&home, &project.root)?;
             db.require_idle(&project.root)?;

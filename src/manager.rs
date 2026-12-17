@@ -1,3 +1,5 @@
+mod runtime;
+
 use crate::{
     node::Node,
     project::{Edit, Project},
@@ -21,6 +23,7 @@ pub fn default_spec(name: &str, modern_yarn: bool) -> &'static str {
     match name {
         "pnpm" => "pnpm@10",
         "bun" => "bun@1",
+        "deno" => "deno@2",
         "yarn" if modern_yarn => "yarn@4",
         "yarn" => "yarn@1",
         _ => "npm",
@@ -55,7 +58,7 @@ pub(crate) fn executable(bin: &Path, program: &str) -> PathBuf {
 }
 
 pub fn command(home: &Path, node: &Node, bin: &Path, program: &str) -> Result<Command> {
-    command_with_paths(home, node, bin, program, std::iter::empty())
+    command_with_paths(home, Some(node), bin, program, std::iter::empty())
 }
 
 fn project_bins(project: &Project) -> impl Iterator<Item = PathBuf> + '_ {
@@ -75,7 +78,7 @@ pub fn script_command(
 ) -> Result<Command> {
     command_with_paths(
         home,
-        node,
+        Some(node),
         manager.map_or(&node.bin, |pm| &pm.bin),
         program.to_str().context("binary path must be UTF-8")?,
         project_bins(project),
@@ -90,13 +93,13 @@ pub fn local_path(project: &Project, name: &str) -> Option<PathBuf> {
 
 fn command_with_paths(
     home: &Path,
-    node: &Node,
+    node: Option<&Node>,
     bin: &Path,
     program: &str,
     paths: impl Iterator<Item = PathBuf>,
 ) -> Result<Command> {
     #[cfg(windows)]
-    let mut cmd = if bin == node.bin && matches!(program, "npm" | "npx") {
+    let mut cmd = if node.is_some_and(|n| bin == n.bin) && matches!(program, "npm" | "npx") {
         let mut cmd = Command::new(bin.join("node.exe"));
         cmd.arg(bin.join(format!("node_modules/npm/bin/{program}-cli.js")));
         cmd
@@ -108,8 +111,9 @@ fn command_with_paths(
     let path = env::var_os("PATH").unwrap_or_default();
     let path = env::join_paths(
         paths
-            .chain((bin != node.bin).then(|| bin.to_owned()))
-            .chain([node.bin.clone(), home.join("bin")])
+            .chain([bin.to_owned()])
+            .chain(node.filter(|n| n.bin != bin).map(|n| n.bin.clone()))
+            .chain([home.join("bin")])
             .chain(env::split_paths(&path)),
     )?;
     cmd.env("PATH", path)
@@ -155,48 +159,13 @@ fn provision(
             && version.starts_with(|c: char| c.is_ascii_digit()),
         "expected a numeric version, got {pin:?}"
     );
-    let arch = match env::consts::ARCH {
-        "x86_64" => "x64",
-        "aarch64" => "arm64",
-        arch => bail!("unsupported architecture: {arch}"),
-    };
     let package = match name {
-        "npm" | "pnpm" => name.to_owned(),
-        "yarn" if version.split('.').next() == Some("1") => "yarn".into(),
-        "yarn" => "@yarnpkg/cli-dist".into(),
-        "bun" => {
-            let os = if cfg!(windows) {
-                "windows"
-            } else {
-                crate::platform::NPM_OS
-            };
-            let cpu = if arch == "arm64" { "aarch64" } else { arch };
-            let suffix = if crate::platform::musl_host() {
-                "-musl"
-            } else {
-                ""
-            };
-            format!("@oven/bun-{os}-{cpu}{suffix}")
-        }
-        "deno" => {
-            ensure!(
-                !crate::platform::musl_host(),
-                "Deno Linux releases require glibc"
-            );
-            let suffix = if cfg!(target_os = "linux") {
-                "-glibc"
-            } else {
-                ""
-            };
-            format!("@deno/{}-{arch}{suffix}", crate::platform::NPM_OS)
-        }
+        "npm" | "pnpm" => name,
+        "yarn" if version.split('.').next() == Some("1") => "yarn",
+        "yarn" => "@yarnpkg/cli-dist",
         _ => bail!("unsupported tool: {name}"),
     };
-    let managers = home.join(if matches!(name, "bun" | "deno") {
-        "runtimes"
-    } else {
-        "managers"
-    });
+    let managers = home.join("managers");
     let key = format!("{name}-{version}-{:x}", Sha256::digest(pin));
     let dir = managers.join(&key);
     let bin = dir.join("node_modules/.bin");
@@ -251,19 +220,6 @@ fn provision(
         .status()?;
     check(status, &format!("installing {source}"))?;
     let bins = tmp.join("node_modules/.bin");
-    if matches!(name, "bun" | "deno") {
-        fs::create_dir_all(&bins)?;
-        let executable = if name == "bun" { "bin/bun" } else { "deno" };
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(format!("../{package}/{executable}"), bins.join(name))?;
-        #[cfg(windows)]
-        fs::hard_link(
-            tmp.join("node_modules")
-                .join(&package)
-                .join(format!("{executable}.exe")),
-            bins.join(format!("{name}.exe")),
-        )?;
-    }
     ensure!(
         executable(&bins, name).is_file(),
         "{source} did not provide {name}"
@@ -287,87 +243,7 @@ pub struct Manager {
     pub id: String,
 }
 
-fn bun_version(home: &Path, path: &Path) -> Option<String> {
-    use std::io::Write;
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-    let meta = path.metadata().ok()?;
-    #[cfg(windows)]
-    let key = {
-        use std::os::windows::fs::MetadataExt;
-        let (volume, id) = crate::registry::identity(path, &meta)?;
-        format!("{volume}:{id}:{}:{}", meta.last_write_time(), meta.len())
-    };
-    #[cfg(unix)]
-    let key = format!(
-        "{}:{}:{}:{}",
-        meta.dev(),
-        meta.ino(),
-        meta.ctime(),
-        meta.ctime_nsec()
-    );
-    let cache = home.join("bun-version");
-    if let Ok(saved) = fs::read_to_string(&cache)
-        && let Some((id, version)) = saved.split_once(' ')
-        && id == key
-    {
-        return Some(version.into());
-    }
-    let result = Command::new(path)
-        .current_dir(home)
-        .arg("--version")
-        .output()
-        .ok()?;
-    if !result.status.success() {
-        return None;
-    }
-    let version = std::str::from_utf8(&result.stdout).ok()?.trim();
-    if let Ok(mut temp) = tempfile::NamedTempFile::new_in(home)
-        && write!(temp, "{key} {version}").is_ok()
-    {
-        let _ = temp.persist(cache);
-    }
-    Some(version.into())
-}
-
 impl Manager {
-    pub fn installed_bun(home: &Path, spec: &str) -> Option<Self> {
-        if crate::node::managed_only() {
-            return None;
-        }
-        let pin = spec.strip_prefix("bun@")?;
-        if pin.is_empty()
-            || pin.len() >= 80
-            || !pin.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        {
-            return None;
-        }
-        let user = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        let bin = env::var_os("BUN_INSTALL")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os(user).map(|path| PathBuf::from(path).join(".bun")))?
-            .join("bin");
-        let executable = executable(&bin, "bun");
-        if !bin.is_absolute()
-            || !executable.is_file()
-            || crate::platform::canonicalize(&executable).ok()? == env::current_exe().ok()?
-        {
-            return None;
-        }
-        let version = bun_version(home, &executable)?;
-        if !node_semver::Range::parse(pin)
-            .ok()?
-            .satisfies(&node_semver::Version::parse(&version).ok()?)
-        {
-            return None;
-        }
-        Some(Self {
-            name: "bun".into(),
-            id: format!("bun@{version}"),
-            bin,
-        })
-    }
-
     pub fn ensure(home: &Path, node: &Node, spec: &str) -> Result<Self> {
         Self::for_project(home, node, spec, true)
     }
@@ -424,9 +300,6 @@ impl Manager {
         } else {
             bin
         };
-        if matches!(name, "bun" | "deno") {
-            crate::used_runtime(bin.ancestors().nth(2).context("missing runtime root")?);
-        }
         Ok(Self {
             bin,
             name: name.into(),
@@ -434,8 +307,8 @@ impl Manager {
         })
     }
 
-    pub fn cmd(&self, home: &Path, node: &Node, cwd: &Path) -> Result<Command> {
-        let mut cmd = command(home, node, &self.bin, &self.name)?;
+    pub fn cmd(&self, home: &Path, node: Option<&Node>, cwd: &Path) -> Result<Command> {
+        let mut cmd = command_with_paths(home, node, &self.bin, &self.name, std::iter::empty())?;
         cmd.current_dir(cwd);
         if self.name == "pnpm" {
             cmd.env("pnpm_config_runtime", "false")
@@ -446,7 +319,13 @@ impl Manager {
         Ok(cmd)
     }
 
-    pub fn edit(&self, home: &Path, node: &Node, project: &Project, edit: Edit<'_>) -> Result<()> {
+    pub fn edit(
+        &self,
+        home: &Path,
+        node: Option<&Node>,
+        project: &Project,
+        edit: Edit<'_>,
+    ) -> Result<()> {
         let npm = self.name == "npm";
         let (verb, packages, dev) = match edit {
             Edit::Add { packages, dev } => (if npm { "install" } else { "add" }, packages, dev),
@@ -454,6 +333,14 @@ impl Manager {
         };
         let mut cmd = self.cmd(home, node, &project.package)?;
         cmd.env("JSLOOM_INSTALL_ROOT", &project.root).arg(verb);
+        ensure!(
+            packages.iter().all(|name| !name.starts_with('-')),
+            "expected dependency names, not manager options"
+        );
+        ensure!(
+            !(dev && project.is_deno() && !project.package.join("package.json").is_file()),
+            "Deno requires package.json for devDependencies; omit -D"
+        );
         if dev {
             cmd.arg("-D");
         }
@@ -463,7 +350,7 @@ impl Manager {
     pub fn install(
         &self,
         home: &Path,
-        node: &Node,
+        node: Option<&Node>,
         project: &Project,
         rebuild: bool,
     ) -> Result<()> {
@@ -471,13 +358,14 @@ impl Manager {
         cmd.env("JSLOOM_INSTALL_ROOT", &project.root);
         let locked = project.locked();
         let existing = project.root.join("node_modules").try_exists()?;
-        eprintln!(
-            "jsl: syncing {} with {} (Node {})",
-            project.root.display(),
-            self.id,
-            node.version
-        );
+        eprintln!("jsl: syncing {} with {}", project.root.display(), self.id);
         match self.name.as_str() {
+            "deno" => {
+                cmd.arg("install");
+                if locked {
+                    cmd.arg("--frozen");
+                }
+            }
             "npm" if locked && !existing => {
                 cmd.arg("ci");
             }
@@ -516,7 +404,7 @@ impl Manager {
     pub fn local(
         manager: Option<&Self>,
         home: &Path,
-        node: &Node,
+        node: Option<&Node>,
         project: &Project,
         name: &str,
         args: &[OsString],
@@ -531,7 +419,17 @@ impl Manager {
         }
         let target = local_path(project, name)
             .with_context(|| format!("no installed binary {name:?} in this project"))?;
-        let mut cmd = script_command(home, node, project, manager, &target)?;
+        let bin = manager
+            .map(|pm| &pm.bin)
+            .or_else(|| node.map(|n| &n.bin))
+            .context("missing runtime")?;
+        let mut cmd = command_with_paths(
+            home,
+            node,
+            bin,
+            target.to_str().context("binary path must be UTF-8")?,
+            project_bins(project),
+        )?;
         cmd.current_dir(&project.package).args(args);
         Ok(cmd)
     }
@@ -539,13 +437,14 @@ impl Manager {
     pub fn run(
         &self,
         home: &Path,
-        node: &Node,
+        node: Option<&Node>,
         package: &Path,
         script: &str,
         args: &[OsString],
     ) -> Result<Command> {
         let mut cmd = self.cmd(home, node, package)?;
-        cmd.args(["run", script]);
+        let action = if self.name == "deno" { "task" } else { "run" };
+        cmd.args([action, script]);
         if self.name == "npm" && !args.is_empty() {
             cmd.arg("--");
         }

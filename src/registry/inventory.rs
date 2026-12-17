@@ -1,5 +1,6 @@
 use super::{
-    DB_NAME, Entry, Item, Registry, age, civil_date, missing, now_unix, status, utf8_path,
+    DB_NAME, Entry, Item, Registry, SelectedNode, SelectedRuntime, Selection, Selections, age,
+    civil_date, missing, now_unix, standalone_spec, status, utf8_path,
 };
 use crate::project::Project;
 use anyhow::Result;
@@ -11,6 +12,9 @@ use std::{
 pub struct Inspection {
     pub installed: Option<(String, String)>,
     pub status: &'static str,
+    pub detail: String,
+    pub selected: Option<SelectedNode>,
+    pub selected_tool: Option<SelectedRuntime>,
 }
 
 pub(super) fn ready(state: &str) -> bool {
@@ -23,33 +27,92 @@ impl Item {
     }
 }
 
+fn availability(
+    project: &Project,
+    entry: &Entry,
+    selected: &Selection,
+) -> Option<(&'static str, String)> {
+    if project.runtime() == "node" {
+        match &selected.node {
+            Some(node) if node.version != entry.node => {
+                return Some((
+                    "runtime changed",
+                    format!(
+                        "Selected Node {}; last sync used {}",
+                        node.version, entry.node
+                    ),
+                ));
+            }
+            None => {
+                return Some((
+                    "runtime missing",
+                    format!("Node {} is not installed locally", project.node),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if standalone_spec(&project.manager) {
+        match &selected.tool {
+            Some(tool) if tool.id != entry.manager => {
+                return Some((
+                    "runtime changed",
+                    format!("Selected {}; last sync used {}", tool.id, entry.manager),
+                ));
+            }
+            None => {
+                return Some((
+                    "runtime missing",
+                    format!("No verified local {} installation", project.manager),
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn project_state(
     project: &Project,
     entry: Option<&Entry>,
     interrupted: bool,
-) -> Result<&'static str> {
+    selected: &Selection,
+) -> Result<(&'static str, String)> {
     if interrupted {
-        return Ok("interrupted");
+        return Ok(("interrupted", String::new()));
     }
     let Some(entry) = entry else {
-        return Ok(if crate::has_install(&project.root) {
-            "unmanaged"
-        } else {
-            "discovered"
-        });
+        return Ok((
+            if crate::has_install(&project.root) {
+                "unmanaged"
+            } else {
+                "discovered"
+            },
+            String::new(),
+        ));
     };
     if project.root != Path::new(&entry.root) {
-        return Ok("changed");
+        return Ok(("changed", String::new()));
     }
     let state = status(entry);
-    if ready(state) && entry.stamp.as_deref() != Some(&project.stamp(&entry.node, &entry.manager)?)
-    {
-        return Ok("stale");
+    if ready(state) {
+        if entry.stamp.as_deref() != Some(&project.stamp(&entry.node, &entry.manager)?) {
+            return Ok(("stale", String::new()));
+        }
+        if let Some((state, detail)) = availability(project, entry, selected) {
+            return Ok((state, detail));
+        }
     }
-    Ok(state)
+    Ok((state, String::new()))
 }
 
-fn refresh(item: &mut Item, entry: Option<Entry>, common: Option<&Path>, interrupted: bool) {
+fn refresh(
+    item: &mut Item,
+    entry: Option<Entry>,
+    common: Option<&Path>,
+    interrupted: bool,
+    selections: &Selections<'_>,
+) {
     let path = &item.root;
     let canonical = crate::platform::canonicalize(path).ok();
     item.checkout = canonical
@@ -63,17 +126,27 @@ fn refresh(item: &mut Item, entry: Option<Entry>, common: Option<&Path>, interru
     if canonical.is_none() && missing(path) {
         item.status = "missing".into();
         item.detail = "Checkout absent; jsl gc can forget this entry".into();
-    } else if canonical.as_ref() != Some(path) || !path.join("package.json").is_file() {
+    } else if canonical.as_ref() != Some(path) || !crate::project::has_manifest(path) {
         item.status = "changed".into();
-        item.detail = "Project root moved or package.json missing".into();
+        item.detail = "Project root moved or manifest missing".into();
     } else {
-        match Project::find(path, None) {
-            Ok(project) => {
-                let state =
-                    project_state(&project, entry.as_ref(), interrupted).unwrap_or("unreadable");
+        match Project::find(path, None).and_then(|project| {
+            let selection = selections.for_project(&project)?;
+            Ok((project, selection))
+        }) {
+            Ok((project, selection)) => {
+                item.runtime = project.runtime();
+                let (state, detail) =
+                    project_state(&project, entry.as_ref(), interrupted, &selection)
+                        .unwrap_or(("unreadable", String::new()));
+                item.selected_node = selection.node;
                 item.detail = match &entry {
                     _ if state == "interrupted" => {
                         "Run jsl sync to recover the interrupted install".into()
+                    }
+                    _ if !detail.is_empty() => detail,
+                    Some(e) if e.node == "none" => {
+                        format!("Last sync: {} ({})", e.manager, civil_date(e.last_used))
                     }
                     Some(e) => format!(
                         "Last sync: node@{}  {}  ({})",
@@ -86,7 +159,11 @@ fn refresh(item: &mut Item, entry: Option<Entry>, common: Option<&Path>, interru
                 if item.checkout.as_ref().is_some_and(|c| c.linked) {
                     item.detail.push_str("  |  linked checkout");
                 }
-                item.status = state.into();
+                item.status = match state {
+                    "runtime changed" | "runtime missing" => "not synced",
+                    state => state,
+                }
+                .into();
                 item.manager = project.manager;
                 item.node = project.node;
             }
@@ -95,10 +172,6 @@ fn refresh(item: &mut Item, entry: Option<Entry>, common: Option<&Path>, interru
                 item.detail = format!("{err:#}");
             }
         }
-    }
-    if let Some(e) = entry {
-        item.installed_node = Some(e.node);
-        item.installed_manager = Some(e.manager);
     }
 }
 
@@ -110,6 +183,28 @@ impl Registry {
         Self::open(home)?.cached_inventory()
     }
 
+    fn base_item(root: PathBuf, node: Option<&str>, manager: Option<&str>) -> Item {
+        Item {
+            runtime: match (node, manager) {
+                (Some("none"), Some(spec)) if spec.starts_with("deno@") => "deno",
+                (Some("none"), Some(spec)) if spec.starts_with("bun@") => "bun",
+                (Some(_), _) => "node",
+                _ => "",
+            },
+            root,
+            node: String::new(),
+            manager: String::new(),
+            installed_node: node.map(str::to_owned),
+            installed_manager: manager.map(str::to_owned),
+            selected_node: None,
+            status: String::new(),
+            last_used: String::new(),
+            last_used_unix: None,
+            detail: String::new(),
+            checkout: None,
+        }
+    }
+
     pub fn cached_inventory(&self) -> Result<Vec<Item>> {
         let now = now_unix();
         let mut query = self.conn.prepare(
@@ -119,20 +214,17 @@ impl Registry {
         )?;
         let rows = query.query_map([], |row| {
             let last: Option<i64> = row.get(3)?;
-            Ok(Item {
-                root: PathBuf::from(row.get::<_, String>(0)?),
-                node: String::new(),
-                manager: String::new(),
-                installed_node: row.get(1)?,
-                installed_manager: row.get(2)?,
-                last_used: last
-                    .map(|time| age(time, now))
-                    .unwrap_or_else(|| "never".into()),
-                last_used_unix: last,
-                detail: String::new(),
-                status: "cached".into(),
-                checkout: None,
-            })
+            let mut item = Self::base_item(
+                PathBuf::from(row.get::<_, String>(0)?),
+                row.get::<_, Option<String>>(1)?.as_deref(),
+                row.get::<_, Option<String>>(2)?.as_deref(),
+            );
+            item.last_used = last
+                .map(|time| age(time, now))
+                .unwrap_or_else(|| "never".into());
+            item.last_used_unix = last;
+            item.status = "cached".into();
+            Ok(item)
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -158,28 +250,25 @@ impl Registry {
             .collect::<rusqlite::Result<HashSet<_>>>()?;
         for root in roots {
             let entry = self.load_entry(utf8_path(&root)?)?;
-            items.push(Item {
-                node: String::new(),
-                manager: String::new(),
-                installed_node: None,
-                installed_manager: None,
-                status: String::new(),
-                last_used: entry
-                    .as_ref()
-                    .map(|e| age(e.last_used, now))
-                    .unwrap_or_else(|| "never".into()),
-                last_used_unix: entry.as_ref().map(|e| e.last_used),
-                detail: String::new(),
-                checkout: None,
+            let mut item = Self::base_item(
                 root,
-            });
+                entry.as_ref().map(|e| e.node.as_str()),
+                entry.as_ref().map(|e| e.manager.as_str()),
+            );
+            item.last_used = entry
+                .as_ref()
+                .map(|e| age(e.last_used, now))
+                .unwrap_or_else(|| "never".into());
+            item.last_used_unix = entry.as_ref().map(|e| e.last_used);
+            items.push(item);
             entries.push(entry);
         }
         snapshot.commit()?;
 
+        let selections = Selections::new(&self.home);
         let inspect = |(item, entry): (&mut Item, Option<Entry>)| -> Result<()> {
             let pending = interrupted.contains(utf8_path(&item.root)?);
-            refresh(item, entry, common, pending);
+            refresh(item, entry, common, pending, &selections);
             Ok(())
         };
         let mut rows = items.iter_mut().zip(entries);
@@ -243,10 +332,21 @@ impl Registry {
 
     pub fn inspect(&self, project: &Project) -> Result<Inspection> {
         let entry = self.load_entry(utf8_path(&project.root)?)?;
-        let state = project_state(
+        let selected = Selection {
+            node: if project.runtime() == "node" {
+                super::selected_node(&self.home, &project.node)?
+            } else {
+                None
+            },
+            tool: standalone_spec(&project.manager)
+                .then(|| super::selected_tool(&self.home, &project.manager))
+                .flatten(),
+        };
+        let (state, detail) = project_state(
             project,
             entry.as_ref(),
             self.pending(&project.root)?.is_some(),
+            &selected,
         )?;
         let installed = entry
             .filter(|e| e.stamp.is_some() && state != "changed")
@@ -254,11 +354,17 @@ impl Registry {
         let status = match state {
             state if ready(state) => "ready",
             "interrupted" => "interrupted",
-            "stale" => "inputs changed",
+            "stale" | "runtime changed" => "inputs changed",
             "sleeping" if installed.is_some() => "missing dependencies",
             _ => "not synced",
         };
-        Ok(Inspection { installed, status })
+        Ok(Inspection {
+            installed,
+            status,
+            detail,
+            selected: selected.node,
+            selected_tool: selected.tool,
+        })
     }
 }
 

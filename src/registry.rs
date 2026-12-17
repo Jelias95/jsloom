@@ -1,9 +1,10 @@
 mod inventory;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -19,13 +20,123 @@ pub struct Item {
     pub root: PathBuf,
     pub node: String,
     pub manager: String,
+    pub runtime: &'static str,
     pub installed_node: Option<String>,
     pub installed_manager: Option<String>,
+    pub selected_node: Option<SelectedNode>,
     pub status: String,
     pub last_used: String,
     pub last_used_unix: Option<i64>,
     pub detail: String,
     pub checkout: Option<crate::discovery::Checkout>,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct SelectedNode {
+    pub version: String,
+    pub path: PathBuf,
+    pub source: &'static str,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct SelectedRuntime {
+    pub id: String,
+    pub path: PathBuf,
+    pub source: &'static str,
+}
+
+#[derive(Default)]
+struct Selection {
+    node: Option<SelectedNode>,
+    tool: Option<SelectedRuntime>,
+}
+
+struct Selections<'a> {
+    home: &'a Path,
+    nodes: Mutex<HashMap<String, Option<SelectedNode>>>,
+    tools: Mutex<HashMap<String, Option<SelectedRuntime>>>,
+}
+
+impl<'a> Selections<'a> {
+    fn new(home: &'a Path) -> Self {
+        Self {
+            home,
+            nodes: Mutex::default(),
+            tools: Mutex::default(),
+        }
+    }
+
+    fn for_project(&self, project: &crate::project::Project) -> Result<Selection> {
+        let mut selection = Selection::default();
+        if project.runtime() == "node" {
+            selection.node = cached(&self.nodes, &project.node, || {
+                selected_node(self.home, &project.node)
+            })?;
+        }
+        if standalone_spec(&project.manager) {
+            selection.tool = cached(&self.tools, &project.manager, || {
+                Ok(selected_tool(self.home, &project.manager))
+            })?;
+        }
+        Ok(selection)
+    }
+}
+
+fn cached<T: Clone>(
+    cache: &Mutex<HashMap<String, T>>,
+    key: &str,
+    resolve: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hit) = cache.get(key) {
+        return Ok(hit.clone());
+    }
+    let value = resolve()?;
+    cache.insert(key.to_owned(), value.clone());
+    Ok(value)
+}
+
+fn standalone_spec(spec: &str) -> bool {
+    spec.starts_with("bun@") || spec.starts_with("deno@")
+}
+
+fn selected_node(home: &Path, spec: &str) -> Result<Option<SelectedNode>> {
+    Ok(crate::node::local(home, spec)?.map(|node| SelectedNode {
+        source: node_source(home, &node.bin),
+        version: node.version,
+        path: node.bin,
+    }))
+}
+
+fn selected_tool(home: &Path, spec: &str) -> Option<SelectedRuntime> {
+    let pm = crate::manager::Manager::local_runtime(home, spec)?;
+    let source = if pm.bin.starts_with(home.join("runtimes")) {
+        "managed"
+    } else {
+        "external"
+    };
+    Some(SelectedRuntime {
+        id: pm.id,
+        path: pm.bin,
+        source,
+    })
+}
+
+fn node_source(home: &Path, bin: &Path) -> &'static str {
+    if bin.starts_with(home.join("runtimes/node")) {
+        return "managed";
+    }
+    if bin.components().any(|c| c.as_os_str() == "node-versions") {
+        "fnm"
+    } else if bin.ancestors().any(|dir| dir.ends_with("versions/node"))
+        || std::env::var_os("NVM_HOME").is_some_and(|path| bin.starts_with(path))
+    {
+        "nvm"
+    } else {
+        "system"
+    }
 }
 
 pub struct Registry {

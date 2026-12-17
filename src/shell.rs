@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use std::os::unix::fs::symlink;
 use std::{env, fs, path::Path, process::Command};
 
-const NAMES: &[&str] = &["node", "npm", "npx", "pnpm", "yarn", "bun"];
+const NAMES: &[&str] = &["node", "npm", "npx", "pnpm", "yarn", "bun", "deno"];
 
 pub fn invoked_as() -> Option<&'static str> {
     let arg = env::args_os().next()?;
@@ -76,7 +76,12 @@ pub fn env_script(home: &Path, off: bool) -> Result<()> {
 pub fn selection(cwd: &Path, preferred: Option<&str>) -> Result<(String, Option<String>)> {
     if project::nearest(cwd).is_some() {
         let p = Project::find(cwd, preferred)?;
-        return Ok((p.node, Some(p.manager)));
+        let node = if p.node == "none" {
+            "lts/*".into()
+        } else {
+            p.node
+        };
+        return Ok((node, Some(p.manager)));
     }
     for dir in cwd.ancestors() {
         if let Some(spec) = project::node_spec(dir, &serde_json::Value::Null)? {
@@ -92,20 +97,26 @@ pub fn selection(cwd: &Path, preferred: Option<&str>) -> Result<(String, Option<
 pub fn dispatch(home: &Path, name: &str) -> Result<Command> {
     let cwd = env::current_dir()?;
     let (spec, project_manager) = selection(&cwd, None)?;
+    let requested = if name == "npx" { "npm" } else { name };
+    let pin = project_manager
+        .as_deref()
+        .filter(|pin| pin.split('@').next() == Some(requested))
+        .unwrap_or_else(|| manager::default_spec(requested, false));
+    if matches!(name, "bun" | "deno") {
+        let pm = Manager::runtime(home, pin, true)?;
+        let mut cmd = Command::new(manager::executable(&pm.bin, name));
+        cmd.args(env::args_os().skip(1));
+        return Ok(cmd);
+    }
     let node = node::ensure(home, &spec)?;
     let mut cmd = if name == "node" {
         manager::command(home, &node, &node.bin, name)?
     } else {
-        let requested = if name == "npx" { "npm" } else { name };
-        let pin = project_manager
-            .as_deref()
-            .filter(|pin| pin.split('@').next() == Some(requested))
-            .unwrap_or_else(|| manager::default_spec(requested, false));
         let pm = Manager::ensure(home, &node, pin)?;
         if name == "npx" {
             manager::command(home, &node, &pm.bin, name)?
         } else {
-            pm.cmd(home, &node, &cwd)?
+            pm.cmd(home, Some(&node), &cwd)?
         }
     };
     cmd.args(env::args_os().skip(1));

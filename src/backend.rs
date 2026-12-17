@@ -6,7 +6,7 @@ use crate::{
     registry::Registry,
     session::{ProjectGuard, handoff},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     ffi::OsString,
     fs::File,
@@ -41,64 +41,94 @@ pub enum LaunchMode {
     Prepare,
 }
 
-enum Backend {
-    Native,
-    Compatibility(Manager),
+pub enum Environment {
+    Native(Node),
+    Delegated {
+        manager: Manager,
+        node: Option<Node>,
+    },
 }
 
-impl Backend {
-    fn select(home: &Path, project: &Project, allow_install: bool) -> Result<(Node, Self)> {
+impl Environment {
+    pub fn select(home: &Path, project: &Project, allow_install: bool) -> Result<Self> {
         let native = project.manager == native::NAME;
         ensure!(
             native == project.root.join(native::LOCK).try_exists()?,
             "backend changed during preparation; retry"
         );
-        if let Some(bun) = Manager::installed_bun(home, &project.manager) {
-            let runtime = if project.node_declared {
-                node::for_project(home, &project.node, allow_install)?
-            } else {
-                Node {
-                    bin: bun.bin.clone(),
-                    version: "none".into(),
-                }
-            };
-            return Ok((runtime, Self::Compatibility(bun)));
-        }
-        let node = node::for_project(home, &project.node, allow_install)?;
         if native {
-            Ok((node, Self::Native))
-        } else {
-            let pm = Manager::for_project(home, &node, &project.manager, allow_install)?;
-            Ok((node, Self::Compatibility(pm)))
+            return Ok(Self::Native(node::for_project(
+                home,
+                &project.node,
+                allow_install,
+            )?));
         }
+        let node = (project.runtime() == "node")
+            .then(|| node::for_project(home, &project.node, allow_install))
+            .transpose()?;
+        let manager = if matches!(project.manager.split('@').next(), Some("bun" | "deno")) {
+            Manager::runtime(home, &project.manager, allow_install)?
+        } else {
+            Manager::for_project(
+                home,
+                node.as_ref().context("manager requires Node")?,
+                &project.manager,
+                allow_install,
+            )?
+        };
+        Ok(Self::Delegated { manager, node })
+    }
+
+    pub fn manager(&self) -> Option<&Manager> {
+        match self {
+            Self::Native(_) => None,
+            Self::Delegated { manager, .. } => Some(manager),
+        }
+    }
+
+    pub fn node(&self) -> Option<&Node> {
+        match self {
+            Self::Native(node) => Some(node),
+            Self::Delegated { node, .. } => node.as_ref(),
+        }
+    }
+
+    fn node_version(&self) -> &str {
+        self.node().map_or("none", |node| &node.version)
     }
 
     fn id(&self) -> &str {
-        match self {
-            Self::Native => "jsloom@1",
-            Self::Compatibility(pm) => &pm.id,
-        }
+        self.manager().map_or("jsloom@1", |pm| &pm.id)
     }
 
-    fn launch(
-        &self,
-        home: &Path,
-        node: &Node,
-        project: &Project,
-        target: Target<'_>,
-    ) -> Result<Command> {
-        let manager = match self {
-            Self::Compatibility(pm) => Some(pm),
-            Self::Native => None,
-        };
+    fn launch(&self, home: &Path, project: &Project, target: Target<'_>) -> Result<Command> {
+        let manager = self.manager();
+        let node = self.node();
         match target {
             Target::Script { name, args, direct } => {
-                if !direct && let Some(pm) = manager {
+                if let Some(pm) = manager
+                    && (!direct || node.is_none())
+                {
                     return pm.run(home, node, &project.package, name, args);
                 }
-                crate::script::run(home, node, project, manager, name, args)
+                crate::script::run(
+                    home,
+                    node.context("script requires Node")?,
+                    project,
+                    manager,
+                    name,
+                    args,
+                )
             }
             Target::Binary { name, args } => {
+                if let Some(pm) = manager
+                    && name == pm.name
+                    && matches!(name, "bun" | "deno")
+                {
+                    let mut cmd = pm.cmd(home, node, &project.package)?;
+                    cmd.args(args);
+                    return Ok(cmd);
+                }
                 Manager::local(manager, home, node, project, name, args)
             }
         }
@@ -108,14 +138,13 @@ impl Backend {
         &'a self,
         home: &'a Path,
         project: &'a Project,
-        node: &'a Node,
         offline: bool,
         hardlink: bool,
     ) -> native::prepare::Preparation<'a> {
         native::prepare::Preparation {
             home,
             project,
-            runtime: &node.version,
+            runtime: self.node_version(),
             manager: self.id(),
             offline,
             hardlink,
@@ -130,11 +159,19 @@ pub fn isolated(
     target: Target<'_>,
 ) -> Result<Command> {
     target.validate(project)?;
-    let (node, backend) = Backend::select(home, project, !offline)?;
-    backend
-        .preparation(home, project, &node, offline, false)
-        .snapshot()?;
-    backend.launch(home, &node, project, target)
+    let env = Environment::select(home, project, !offline)?;
+    if let Some(pm) = env.manager().filter(|pm| pm.name == "deno") {
+        ensure!(project.locked(), "isolate requires deno.lock");
+        let mut install = pm.cmd(home, env.node(), &project.root)?;
+        install.args(["install", "--frozen"]);
+        if offline {
+            install.arg("--cached-only");
+        }
+        crate::manager::check(install.status()?, "Deno snapshot install")?;
+    } else {
+        env.preparation(home, project, offline, false).snapshot()?;
+    }
+    env.launch(home, project, target)
 }
 
 pub struct Checkout<'a> {
@@ -164,14 +201,15 @@ impl Checkout<'_> {
         hardlink: bool,
         json: bool,
     ) -> Result<ExitCode> {
+        ensure!(!self.project.is_deno(), "Deno uses `jsl sync`, not prepare");
         let guard = ProjectGuard::acquire(self.home, &self.project.root, true)?;
         if dry_run {
             return native::prepare::preview(&self.project, &self.db, json);
         }
         self.recover(&guard)?;
-        let (node, backend) = Backend::select(self.home, &self.project, !offline)?;
-        let (receipt, state) = backend
-            .preparation(self.home, &self.project, &node, offline, hardlink)
+        let env = Environment::select(self.home, &self.project, !offline)?;
+        let (receipt, state) = env
+            .preparation(self.home, &self.project, offline, hardlink)
             .checkout(&self.db, &guard)?;
         receipt.report(&self.project.root, state, json)?;
         Ok(ExitCode::SUCCESS)
@@ -195,23 +233,19 @@ impl Checkout<'_> {
         } else {
             self.recover(&guard)?;
         }
-        let (node, backend) = Backend::select(self.home, &self.project, !options.offline)?;
-        self.sync(&node, &backend, options)
+        let env = Environment::select(self.home, &self.project, !options.offline)?;
+        self.sync(&env, options)
     }
 
-    fn sync(&self, node: &Node, backend: &Backend, options: Install<'_>) -> Result<()> {
+    fn sync(&self, env: &Environment, options: Install<'_>) -> Result<()> {
+        let version = env.node_version();
         let (home, project, db) = (self.home, &self.project, &self.db);
         let root = &project.root;
         let record = |project: &Project| {
-            db.record(
-                root,
-                &node.version,
-                backend.id(),
-                &project.stamp(&node.version, backend.id())?,
-            )
+            db.record(root, version, env.id(), &project.stamp(version, env.id())?)
         };
-        match backend {
-            Backend::Native => {
+        match env {
+            Environment::Native(node) => {
                 let editing = options.edit.is_some();
                 native::sync(home, node, project, options, db, || {
                     if editing {
@@ -221,17 +255,17 @@ impl Checkout<'_> {
                     }
                 })
             }
-            Backend::Compatibility(manager) => {
+            Environment::Delegated { manager, node } => {
                 let previous = db.stamp(root)?;
                 db.invalidate(root)?;
                 if let Some(edit) = options.edit {
-                    manager.edit(home, node, project, edit)?;
+                    manager.edit(home, node.as_ref(), project, edit)?;
                 } else {
                     let rebuild = previous
                         .as_deref()
                         .and_then(|s| s.split_once(':'))
-                        .is_some_and(|(old, _)| old != node.version);
-                    manager.install(home, node, project, rebuild)?;
+                        .is_some_and(|(old, _)| old != version);
+                    manager.install(home, node.as_ref(), project, rebuild)?;
                 }
                 record(project)
             }
@@ -248,14 +282,17 @@ impl Checkout<'_> {
             self.db.require_idle(&project.root)?;
         }
         let current_only = matches!(mode, LaunchMode::Current);
-        let (node, backend) = Backend::select(self.home, project, !current_only)?;
+        ensure!(
+            !project.is_deno() || !matches!(mode, LaunchMode::Prepare),
+            "Deno uses `jsl sync`, not prepare"
+        );
+        let env = Environment::select(self.home, project, !current_only)?;
         if matches!(mode, LaunchMode::Prepare) {
-            backend
-                .preparation(self.home, project, &node, false, false)
+            env.preparation(self.home, project, false, false)
                 .checkout(&self.db, &guard)?;
         } else if !self
             .db
-            .current(&project.root, &project.stamp(&node.version, backend.id())?)?
+            .current(&project.root, &project.stamp(env.node_version(), env.id())?)?
         {
             ensure!(
                 !current_only,
@@ -263,9 +300,9 @@ impl Checkout<'_> {
                 project.root.display()
             );
             guard.exclusive(&project.root)?;
-            self.sync(&node, &backend, Install::default())?;
+            self.sync(&env, Install::default())?;
         }
-        let command = backend.launch(self.home, &node, project, target)?;
+        let command = env.launch(self.home, project, target)?;
         drop(self.db);
         let active = guard.running()?;
         handoff(command, &[usage, &active])

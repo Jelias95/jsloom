@@ -693,7 +693,7 @@ fn render_full(out: &mut impl io::Write, app: &mut App, w: usize, h: usize) -> i
     if shown == 0 {
         let (head, hint) = if total == 0 && app.scan.is_some() {
             (
-                "Looking for package.json projects…",
+                "Looking for Node, Bun and Deno projects…",
                 "This is the first scan; results appear when it finishes.".to_string(),
             )
         } else if total == 0 {
