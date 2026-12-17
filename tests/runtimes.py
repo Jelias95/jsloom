@@ -28,11 +28,11 @@ class RuntimeTests(unittest.TestCase):
             CI="1",
         )
 
-    def invoke(self, *args, code=0, cwd=None):
+    def invoke(self, *args, code=0, cwd=None, env=None):
         result = subprocess.run(
             args,
             check=False,
-            env=self.env,
+            env=self.env if env is None else env,
             cwd=cwd or self.app,
             capture_output=True,
             text=True,
@@ -134,8 +134,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn(
             str(self.app), {p["root"] for p in json.loads(self.jsl("scan", "--json"))}
         )
-        binary = self.runtime_path("deno", version)
-        original = self.invoke(binary, "task", "check", *args)
+        original = self.standalone("deno", version, "task", "check", *args)
         self.assertEqual(json.loads(original), json.loads(result))
         self.invoke("git", "init", "-q")
         self.invoke("git", "add", "deno.json", "main.ts", "deno.lock")
@@ -174,8 +173,8 @@ class RuntimeTests(unittest.TestCase):
         self.jsl("sync")
         version = self.check_runtime("bun")
         self.assertIn(f"true {version}", self.jsl("run", "--no-sync", "check"))
-        binary = self.runtime_path("bun", version)
-        self.assertIn(f"true {version}", self.invoke(binary, "run", "check"))
+        original = self.standalone("bun", version, "run", "check")
+        self.assertIn(f"true {version}", original)
         self.jsl("pin", f"bun@{version}")
         self.assertEqual((self.app / ".bun-version").read_text().strip(), version)
         self.jsl("remove", "is-odd")
@@ -185,10 +184,11 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue((self.app / "bun.lock").is_file())
         self.assertFalse((self.home / "runtimes/node").exists())
 
-    def runtime_path(self, name, version):
+    def standalone(self, name, version, *args):
         spec, path = self.jsl("install", f"{name}@{version}").split(" ", 1)
         self.assertEqual(spec, f"{name}@{version}")
-        return Path(path) / name
+        env = dict(self.env, PATH=os.pathsep.join([path, self.env["PATH"]]))
+        return self.invoke(name, *args, env=env)
 
 
 if __name__ == "__main__":
