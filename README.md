@@ -103,6 +103,22 @@ Run **one** of these in an empty directory:
 
 Teammates don't need JSLoom to use the Bun or Deno projects. For example, after `jsl init deno`, both `jsl run dev` and `deno task dev` start the same watcher. Use `jsl exec deno test` to run Deno's built-in test runner; `jsl run test` runs a task named `test` if defined. JSLoom doesn't add Deno permission grants. Use `jsl add is-odd` for npm packages or `jsl add jsr:@std/assert` for JSR; `-D` requires `package.json`.
 
+### Deno workspaces
+
+Point `jsl` at a member, or run it from anywhere inside one:
+
+```sh
+jsl -C packages/api info --json       # Workspace root, selected package and tasks
+jsl -C packages/api add jsr:@std/path # Edit that member; share the root lock
+jsl -C packages/api run test          # Prefer the member's task over the root's
+jsl exec deno task -r check           # Ask Deno to run across the workspace
+jsl sync --offline                    # Require a lock and cached dependencies
+```
+
+JSLoom reads `workspace` in `deno.json` or `deno.jsonc`, including explicit members, `*`, `**` and `!` exclusions. Members can use Deno configuration, `package.json`, or both. Deno tasks take precedence over package scripts in the same directory. A member inherits missing tasks from the root. `jsl pin deno@2` pins the entire workspace, even from a member.
+
+`scan` reports one project per workspace and keeps separate Git checkouts independent. Changing a sibling manifest invalidates `run --no-sync` across that workspace. `sync --locked` requires the configured lockfile (default `deno.lock`); `sync --offline` also requires an installed runtime and a populated Deno cache. These modes and `isolate` reject `lock: false`. Keep local lock and import-map paths within the project.
+
 ### Everyday commands
 
 | Task | Command |
@@ -134,7 +150,7 @@ jsl -C ../feature doctor --json && jsl -C ../feature run --no-sync test
 
 1. Inspect `info --json`. Confirm `root`, `package`, `checkout.branch`, `runtime`, `manager` and `scripts`. `selected_node` and `selected_manager` describe verified local Node and Bun/Deno installations; `installed_*` describes the last sync. An unverified tool can be null. A detached HEAD has a null branch. Outside Git, `checkout` can be null.
 2. If `doctor --json` exits zero with `status: "ready"`, **skip sync** and go to step 4. For `not synced`, `missing dependencies` or `inputs changed`, continue to step 3. For `interrupted`, see [recovery](#troubleshooting). Stop on unexpected errors or missing JSON.
-3. Only install if authorized. For a standalone development checkout, `jsl prepare --dry-run --json` checks local compatibility. If compatible, `jsl prepare --json` installs without running install hooks or migrating. Otherwise use `jsl sync --locked` for native locks, or `jsl sync` for the original manager **only** if lifecycle scripts and possible lockfile edits are authorized. Stop on new build permissions or unexpected errors. Rerun `doctor` before continuing.
+3. Only install if authorized. Use `jsl sync --locked` for native or Deno locks. For standalone Node or Bun checkouts, `jsl prepare --dry-run --json` checks local compatibility. If compatible, `jsl prepare --json` installs without running install hooks or migrating. Otherwise use `jsl sync` for the original manager **only** if lifecycle scripts and possible lockfile edits are authorized. Stop on new build permissions or unexpected errors. Rerun `doctor` before continuing.
 4. Use `run --no-sync` or `exec --no-sync` for the actual task. They refuse provisioning or a stale install. They **do not** prevent the launched code from writing files or accessing the network. The launched program's exit status is returned.
 
 `jsl worktrees --json` lists projects from the same Git repository, including linked worktrees outside the current directory. It doesn't list empty checkouts. `jsl scan ~/repos --depth 6 --json` discovers projects across repositories. Both return arrays. `jsl list --cached --json` is inventory only, not proof of readiness. Use `jsl doctor --all --json` for recorded installations.
@@ -165,7 +181,7 @@ jsl isolate --ref main --offline test    # Local revision; no fetch
 jsl isolate --ref HEAD~1 test -- --watch
 ```
 
-`isolate` uses `git archive`, prepares private dependencies under `$JSLOOM_HOME/sessions`, sets `JSLOOM_COMMIT`, runs the script and removes the snapshot even on failure. It uses the same lock restrictions as `prepare` for Node and Bun. Deno requires `deno.lock` and uses `deno install --frozen` with `--cached-only` when offline. Git archive attributes apply; Git metadata and submodule contents are unavailable. Symlinks and tracked `node_modules` are rejected.
+`isolate` uses `git archive`, prepares private dependencies under `$JSLOOM_HOME/sessions`, sets `JSLOOM_COMMIT`, runs the script and removes the snapshot even on failure. It uses the same lock restrictions as `prepare` for Node and Bun. Deno requires the configured workspace lock and uses `deno install --frozen` with `--cached-only` when offline. Git archive attributes apply; Git metadata and submodule contents are unavailable. Symlinks and tracked `node_modules` are rejected.
 
 **Not a sandbox:** only run trusted commits. Scripts inherit your user permissions, environment and network access even with `--offline`. After a forced termination, preview `jsl gc` and use `jsl gc --apply` when idle to remove leftover snapshots.
 
@@ -181,9 +197,9 @@ If the selected Node already bundles the exact pinned npm version, JSLoom uses i
 
 **Bun and Deno:** JSLoom can download the official platform binaries directly, verifying SHA-512 without invoking Node or npm. It can also reuse compatible tools under `$BUN_INSTALL/bin` or `~/.bun/bin` and `$DENO_INSTALL/bin` or `~/.deno/bin`. Bun honors `.bun-version` and explicit Node requirements. Deno reads `.deno-version` before `.dvmrc`; managed Deno on Linux requires glibc. Inspection uses cached binary identities rather than executing tools. This also applies to borrowed Node on Windows.
 
-`deno.json` and `deno.jsonc` are recognized without `package.json`. In a mixed directory, a Node manager pin, lock or package scripts keep the Node/Bun workflow. Otherwise Deno tasks or `deno.lock` select Deno. To select Deno explicitly where no manager is pinned, use `--manager deno`. Each Deno configuration is treated as a project root. Use `sync` and `run`, not native migration or `prepare`. `jsl node`, `jsl x` and `jsl tool` explicitly request Node even in a Deno or Bun project.
+`deno.json` and `deno.jsonc` work without `package.json`. A Node manager pin or lock keeps the Node/Bun workflow. Otherwise an explicit Deno workspace selects Deno, including its package-only members. In standalone mixed projects, package scripts take precedence over automatic Deno detection. Use `--manager deno` to select Deno explicitly where no manager is pinned. Use `sync` and `run`, not native migration or `prepare`. `jsl node`, `jsl x` and `jsl tool` explicitly request Node even in a Deno or Bun project.
 
-**Lockfile writes:** a fresh locked npm checkout uses `npm ci`. An existing npm install uses `npm install`, which can update its lockfile. Other locked managers use frozen or immutable mode. `--locked` is a native flag, not a way to change npm's behavior.
+**Lockfile writes:** a fresh locked npm checkout uses `npm ci`. An existing npm install uses `npm install`, which can update its lockfile. Other locked managers use frozen or immutable mode. `--locked` applies to native and Deno projects, not npm.
 
 ### Optional shell activation
 
@@ -286,8 +302,8 @@ Some npm tarballs contain both `package/./dist/index.js` and `package/dist/index
 
 | Command | Effect |
 |---|---|
-| `jsl sync --locked` | Refuse native dependency drift instead of updating the lock |
-| `jsl sync --offline` | Also require installed Node and cached packages |
+| `jsl sync --locked` | Require an existing native or Deno lock and reject dependency drift |
+| `jsl sync --offline` | Also require the installed runtime and cached dependencies |
 | `jsl sync --hardlink` | Explicitly share read-only files across trusted native checkouts on one filesystem |
 | `jsl storage` | Count allocated blocks (logical file sizes on Windows), counting hardlinks once; reflink sharing isn't measurable here |
 | `jsl sleep ./old-app` | Preview removal of a managed root `node_modules` |
