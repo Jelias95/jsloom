@@ -97,6 +97,18 @@ impl Environment {
         self.node().map_or("none", |node| &node.version)
     }
 
+    fn libc(&self, home: &Path) -> &'static str {
+        if let Some(node) = self.node() {
+            return node.libc(home);
+        }
+        crate::platform::runtime_libc(
+            crate::platform::musl_host()
+                && self
+                    .manager()
+                    .is_some_and(|pm| pm.bin.starts_with(home.join("runtimes"))),
+        )
+    }
+
     fn id(&self) -> &str {
         self.manager().map_or("jsloom@1", |pm| &pm.id)
     }
@@ -145,6 +157,7 @@ impl Environment {
             home,
             project,
             runtime: self.node_version(),
+            libc: self.libc(home),
             manager: self.id(),
             offline,
             hardlink,
@@ -244,7 +257,12 @@ impl Checkout<'_> {
         let (home, project, db) = (self.home, &self.project, &self.db);
         let root = &project.root;
         let record = |project: &Project| {
-            db.record(root, version, env.id(), &project.stamp(version, env.id())?)
+            db.record(
+                root,
+                version,
+                env.id(),
+                &project.stamp_for(version, env.id(), env.libc(home))?,
+            )
         };
         match env {
             Environment::Native(node) => {
@@ -294,10 +312,10 @@ impl Checkout<'_> {
         if matches!(mode, LaunchMode::Prepare) {
             env.preparation(self.home, project, false, false)
                 .checkout(&self.db, &guard)?;
-        } else if !self
-            .db
-            .current(&project.root, &project.stamp(env.node_version(), env.id())?)?
-        {
+        } else if !self.db.current(
+            &project.root,
+            &project.stamp_for(env.node_version(), env.id(), env.libc(self.home))?,
+        )? {
             ensure!(
                 !current_only,
                 "dependencies not current in {}; run jsl sync",

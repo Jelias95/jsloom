@@ -45,6 +45,14 @@ pub fn libc() -> &'static str {
     }
 }
 
+pub fn runtime_libc(managed: bool) -> &'static str {
+    if cfg!(target_os = "linux") && managed {
+        "glibc"
+    } else {
+        libc()
+    }
+}
+
 pub fn data_dir() -> Result<PathBuf> {
     #[cfg(windows)]
     return env::var_os("LOCALAPPDATA")

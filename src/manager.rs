@@ -279,7 +279,7 @@ impl Manager {
             } else {
                 "arm64"
             };
-            let suffix = if crate::platform::musl_host() {
+            let suffix = if node.libc(home) == "musl" {
                 "-musl"
             } else {
                 ""

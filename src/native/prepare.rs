@@ -32,6 +32,7 @@ pub struct Preparation<'a> {
     pub home: &'a Path,
     pub project: &'a Project,
     pub runtime: &'a str,
+    pub libc: &'static str,
     pub manager: &'a str,
     pub offline: bool,
     pub hardlink: bool,
@@ -137,21 +138,24 @@ impl Preparation<'_> {
     pub fn snapshot(&self) -> Result<()> {
         let data = inputs(&self.project.root)?;
         let lock = lock(self.project, &data)?;
-        let active = graph::validate(&data, &lock.packages)?;
+        let active = graph::validate_for(&data, &lock.packages, self.libc)?;
         std::fs::create_dir(self.project.root.join("node_modules"))?;
         self.install(&lock, &active, &self.project.root)
     }
 
     pub fn checkout(&self, db: &Registry, guard: &ProjectGuard) -> Result<(Receipt, &'static str)> {
         let root = &self.project.root;
-        let stamp = || self.project.stamp(self.runtime, self.manager);
+        let stamp = || {
+            self.project
+                .stamp_for(self.runtime, self.manager, self.libc)
+        };
         let original = stamp()?;
         let data = inputs(root)?;
         let target = format!(
             "{}-{}-{}",
             crate::platform::NPM_OS,
             env::consts::ARCH,
-            crate::platform::libc()
+            self.libc
         );
         let saved = db
             .prepared(root)?
@@ -176,7 +180,7 @@ impl Preparation<'_> {
             other => other.map(|receipt| receipt.key),
         };
         let lock = lock(self.project, &data)?;
-        let active = graph::validate(&data, &lock.packages)?;
+        let active = graph::validate_for(&data, &lock.packages, self.libc)?;
         let mut hash = Sha256::new();
         serde_json::to_writer(
             &mut hash,

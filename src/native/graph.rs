@@ -187,7 +187,7 @@ pub fn version(record: &Value) -> Result<&str> {
     record["version"].as_str().context("missing locked version")
 }
 
-fn supported(record: &Value) -> Result<bool> {
+fn supported(record: &Value, libc: &str) -> Result<bool> {
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -196,9 +196,11 @@ fn supported(record: &Value) -> Result<bool> {
     for (key, target) in [
         ("os", crate::platform::NPM_OS),
         ("cpu", arch),
-        #[cfg(target_os = "linux")]
-        ("libc", crate::platform::libc()),
+        ("libc", libc),
     ] {
+        if target.is_empty() {
+            continue;
+        }
         let Some(field) = record.get(key) else {
             continue;
         };
@@ -226,6 +228,14 @@ pub fn same_inputs(left: &Value, right: &Value) -> bool {
 }
 
 pub fn validate<'a>(manifest: &Value, packages: &'a Packages) -> Result<BTreeSet<&'a str>> {
+    validate_for(manifest, packages, crate::platform::libc())
+}
+
+pub fn validate_for<'a>(
+    manifest: &Value,
+    packages: &'a Packages,
+    libc: &str,
+) -> Result<BTreeSet<&'a str>> {
     let root = root_record(manifest)?;
     let locked = packages.get("").context("missing root package")?;
     ensure!(
@@ -309,7 +319,7 @@ pub fn validate<'a>(manifest: &Value, packages: &'a Packages) -> Result<BTreeSet
                 matches(dep, spec, target)?,
                 "{dep}@{actual} does not satisfy {spec} for {path:?}"
             );
-            let enabled = live && supported(target)?;
+            let enabled = live && supported(target, libc)?;
             ensure!(
                 !live || enabled || record["optionalDependencies"].get(dep).is_some(),
                 "unsupported platform for {next}"
