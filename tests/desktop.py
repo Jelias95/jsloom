@@ -95,6 +95,37 @@ def cycle(binary, base, system):
             [exe, "--version"], cwd=base, env=env, text=True
         )
         assert version in output.splitlines()[0].split()
+        if name in ("bun", "deno"):
+            standalone(binary, base, env, name, version)
+
+
+def standalone(binary, base, env, name, version):
+    project = base / f"{name} standalone"
+    project.mkdir()
+    script = f"{name} run check.ts"
+    if name == "deno":
+        (project / ".deno-version").write_text(version)
+        config = {"tasks": {"check": script}}
+        manifest = "deno.json"
+        runtime = "Deno.version.deno"
+    else:
+        config = {"packageManager": f"bun@{version}", "scripts": {"check": script}}
+        manifest = "package.json"
+        runtime = "Bun.version"
+    (project / manifest).write_text(json.dumps(config))
+    (project / "check.ts").write_text(f"console.log('runtime=' + {runtime});")
+
+    def launch(*args):
+        return subprocess.check_output(
+            [binary, *args], cwd=project, env=env, text=True, timeout=90
+        )
+
+    assert f"runtime={version}" in launch("run", "check").splitlines()
+    assert f"runtime={version}" in launch("run", "--no-sync", "check").splitlines()
+    report = json.loads(launch("doctor", "--json"))
+    assert report["installed_manager"] == f"{name}@{version}"
+    assert report["installed_node"] == "none"
+    assert not (project / "jsloom.lock").exists()
 
 
 if __name__ == "__main__":
