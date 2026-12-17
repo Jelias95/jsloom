@@ -499,9 +499,17 @@ impl Project {
 
     // Hash content, not mtimes: worktrees and branch switches can preserve timestamps.
     pub fn stamp(&self, node: &str, manager: &str) -> Result<String> {
+        self.stamp_for(node, manager, crate::platform::libc())
+    }
+
+    pub fn stamp_for(&self, node: &str, manager: &str, libc: &str) -> Result<String> {
         let mut hash = Sha256::new();
         hash.update(self.node.as_bytes());
         hash.update([0]);
+        if libc != crate::platform::libc() {
+            hash.update(libc.as_bytes());
+            hash.update([0]);
+        }
         let mut inputs = Vec::new();
         let include = |name: &str| {
             let path = self.root.join(name);

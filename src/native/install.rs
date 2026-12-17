@@ -84,7 +84,7 @@ pub fn sync(
         "jsloom.lock is stale; run jsl sync without --locked to update"
     );
     if resolve {
-        graph::validate(previous, &lock.packages)?;
+        graph::validate_for(previous, &lock.packages, node.libc(home))?;
         lock.packages = resolve::update(root, &data, &lock.packages)?;
         if let Some(Edit::Add { packages, dev }) = options.edit {
             let group = dependency_group(dev);
@@ -120,7 +120,7 @@ pub fn sync(
             }
         }
     }
-    let active = graph::validate(&data, &lock.packages)?;
+    let active = graph::validate_for(&data, &lock.packages, node.libc(home))?;
     eprintln!(
         "jsl: syncing {} with JSLoom ({} packages)",
         root.display(),

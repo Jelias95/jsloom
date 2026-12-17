@@ -96,7 +96,13 @@ fn project_state(
     }
     let state = status(entry);
     if ready(state) {
-        if entry.stamp.as_deref() != Some(&project.stamp(&entry.node, &entry.manager)?) {
+        let source = selected
+            .node
+            .as_ref()
+            .map(|node| node.source)
+            .or_else(|| selected.tool.as_ref().map(|tool| tool.source));
+        let libc = crate::platform::runtime_libc(source == Some("managed"));
+        if entry.stamp.as_deref() != Some(&project.stamp_for(&entry.node, &entry.manager, libc)?) {
             return Ok(("stale", String::new()));
         }
         if let Some((state, detail)) = availability(project, entry, selected) {
