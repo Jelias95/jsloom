@@ -25,7 +25,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo fmt --check
-      - run: shellcheck install.sh tests/mutations.sh
+      - run: shellcheck install.sh tests/mutations.sh tests/rootless.sh
       - run: |
           python3 -m venv "$RUNNER_TEMP/lint"
           source "$RUNNER_TEMP/lint/bin/activate"
@@ -209,6 +209,18 @@ jobs:
           docker run --rm -v "$PWD/$ASSET:/usr/local/bin/jsl:ro" \
             -v "$PWD/tests/desktop.py:/test.py:ro" node:24-alpine \
             sh -ec 'apk add --no-cache curl python3 deno && python3 /test.py /usr/local/bin/jsl --system-node'
+      - name: Bootstrap without system tools, then run disconnected
+        if: runner.os == 'Linux'
+        run: |
+          work=$(mktemp -d)
+          exercise() {
+            docker run --rm --read-only --user "$(id -u):$(id -g)" \
+              --network "$1" --tmpfs /tmp:exec -e HOME=/work \
+              -v "$work:/work" -v "$PWD/$ASSET:/usr/local/bin/jsl:ro" \
+              -v "$PWD/tests/rootless.sh:/test.sh:ro" alpine:3.25 sh /test.sh "$2"
+          }
+          exercise bridge cold
+          exercise none offline
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.asset }}

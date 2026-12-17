@@ -36,7 +36,7 @@ Check with `jsl --version`. **Rerun the installer to upgrade.** No administrator
 - **Windows:** installs to `%LOCALAPPDATA%\Programs\JSLoom\jsl.exe` and updates this session's `Path`. Add that directory to your user `Path` for future sessions.
 - **CI or custom directory:** set `JSLOOM_VERSION` (e.g. `2.3.0`) or `JSLOOM_INSTALL_DIR` (absolute directory) in the installer's environment.
 - **Manual:** download the matching binary and `SHA256SUMS` from [GitHub Releases](https://github.com/Jelias95/jsloom/releases/latest), verify the digest, and put it on `PATH` as `jsl` (`chmod +x jsl`) or `jsl.exe`. Don't use `npm install jsl`: that name is unrelated. If you already have a `jsl` linter, choose a different directory.
-- **Runtime downloads:** require `curl`, `tar`, CA certificates and gzip on Unix. The Linux CLI is static. On musl systems such as Alpine, use a compatible system Node with npm and headers (e.g. `node:24-alpine`); official Node Linux downloads require glibc.
+- **Minimal systems:** copy the verified `jsl` binary into a directory on `PATH`. `curl` is only needed for the shell installer. JSLoom handles HTTPS and Unix archive extraction internally. Windows uses the built-in `tar.exe` to unpack Node.
 
 **From source:** in this repository, run `cargo install --locked --path .` with Rust 1.89+ and a C compiler for bundled SQLite. Put Cargo's bin directory on `PATH`.
 
@@ -197,7 +197,9 @@ If the selected Node already bundles the exact pinned npm version, JSLoom uses i
 
 **Bun and Deno:** JSLoom downloads official platform binaries and verifies SHA-512 without invoking Node or npm. It can also reuse compatible tools under `$BUN_INSTALL/bin` or `~/.bun/bin` and `$DENO_INSTALL/bin` or `~/.deno/bin`. Bun honors `.bun-version` and explicit Node requirements. Deno reads `.deno-version` before `.dvmrc`. Inspection uses cached binary identities rather than executing tools. This also applies to borrowed Node on Windows.
 
-**Deno on Alpine:** install the distribution package with `apk add deno`, then use `jsl init deno` or open an existing project. JSLoom checks the installed version against the workspace pin. The upstream Linux download used by `jsl install deno@2` requires glibc, so on musl use the system runtime, not `JSLOOM_MANAGED_ONLY=1`.
+**Alpine and minimal Linux:** use the same `jsl init`, `jsl init bun` and `jsl init deno` commands. Native Node initialization creates the project immediately; the first command that needs Node provisions it. A compatible local tool can be reused. To preinstall a private version, run e.g. `jsl install deno@2.9.9`. No `apk`, `sudo` or shell activation needed.
+
+On musl, or if the upstream binary won't start with the system libraries, JSLoom downloads a shared private loader and libraries from [Distroless](https://github.com/GoogleContainerTools/distroless) and [patchelf](https://github.com/NixOS/patchelf). It verifies [pinned SHA-256 digests](src/linux.rs) and adjusts only the staged executable. Managed Linux runtimes use the glibc ABI for native addons. System runtimes and libraries are untouched. Keep `JSLOOM_HOME` at the same absolute path when reusing this cache across containers; the loader path is embedded in the executable.
 
 `deno.json` and `deno.jsonc` work without `package.json`. A Node manager pin or lock keeps the Node/Bun workflow. Otherwise an explicit Deno workspace selects Deno, including its package-only members. In standalone mixed projects, package scripts take precedence over automatic Deno detection. Use `--manager deno` to select Deno explicitly where no manager is pinned. Use `sync` and `run`, not native migration or `prepare`. `jsl node`, `jsl x` and `jsl tool` explicitly request Node even in a Deno or Bun project.
 
@@ -296,7 +298,7 @@ By default, data lives in `$XDG_DATA_HOME/jsloom` or `~/.local/share/jsloom` on 
 
 Native installs and `prepare` look for tarballs in JSLoom's store, its npm cache, your npm cache and Yarn Classic's v6 cache. Set an absolute `npm_config_cache` or `YARN_CACHE_FOLDER` to override the default cache roots. JSLoom reads external archives without modifying them, verifies each against the lock's SHA-512 or SHA-256 digest and never collects them. A digest mismatch stops installation. `JSLOOM_MANAGED_ONLY=1` disables external cache and runtime borrowing. Expanded pnpm and Bun stores aren't a substitute for verifiable archive bytes.
 
-Missing tarballs download in bounded batches using `curl` 7.66+. Native resolution fetches independent packages together and downloads each name's metadata once per command, even for aliases and different version ranges. Up to eight staging workers create private files using copy-on-write where supported. These optimizations don't replace a package manager's own installer when `sync` runs in compatibility mode.
+Missing tarballs download in bounded parallel batches over HTTPS. Native resolution fetches each name's metadata once per command, even for aliases and different version ranges. Up to eight staging workers create private files using copy-on-write where supported. These optimizations don't replace a package manager's own installer when `sync` runs in compatibility mode.
 
 The SQLite registry keeps its write-ahead log between commands so every short-lived client doesn't need to checkpoint it. Don't delete `registry.db-wal` or copy only `registry.db` for a backup. Use SQLite's `.backup` command for a consistent registry snapshot.
 
@@ -365,7 +367,7 @@ python3 -B bench/resolve.py --binary "$JSLOOM_BIN" --baseline /path/to/older/jsl
 
 Integration tests need Git, Python 3 and a real Node distribution with npm. The [migration matrix](tests/managers.py) additionally needs network access and the selected tools on `PATH`; see the [CI workflow](.github/workflows/ci.yml) for versions.
 
-`python tests/desktop.py /path/to/jsl` exercises managed Node, shims, npm, migration, offline installs, hardlink cleanup, script arguments, package executables, sleep and rollback in a temporary project. It also launches Bun, pnpm and Deno and checks local and inherited Deno tasks from a workspace member. Alpine jobs use `--system-node` to borrow Node and Deno.
+`python tests/desktop.py /path/to/jsl` exercises managed Node, shims, npm, migration, offline installs, hardlink cleanup, script arguments, package executables, sleep and rollback in a temporary project. It also launches Bun, pnpm and Deno and checks local and inherited Deno tasks from a workspace member. Alpine jobs cover both system runtime reuse and [rootless startup](tests/rootless.sh) on a read-only image with no runtimes, followed by a disconnected run.
 
 For the same targeted mutation check as CI, install [cargo-mutants](https://github.com/sourcefrog/cargo-mutants) 27.1.0 and run `bash tests/mutations.sh` on Linux. It mutates initialization choices, Node version selection, dependency lookup, platform selection, name validation and Bun lock import, then runs the Rust tests. Inspect surviving changes in `mutants.out/` and add a behavioral assertion or simplify redundant code. The gate covers these decisions, not every branch in the CLI.
 
