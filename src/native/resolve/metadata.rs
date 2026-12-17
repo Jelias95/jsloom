@@ -3,7 +3,6 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -30,7 +29,6 @@ impl Registry {
             slot => slot.insert(tempfile::tempdir()?),
         }
         .path();
-        // Even 80 maximum-length scoped names fit a Windows command line.
         let mut names = missing.into_iter();
         let mut batch = Vec::with_capacity(names.len().min(80));
         while names.len() > 0 {
@@ -46,21 +44,7 @@ impl Registry {
     }
 
     pub fn read(&self, name: &str) -> Result<Vec<u8>> {
-        let bytes = fs::read(&self.files[name])
-            .with_context(|| format!("reading registry metadata for {name}"))?;
-        if !bytes.starts_with(&[0x1f, 0x8b]) {
-            return Ok(bytes);
-        }
-        const MAX: u64 = 128 * 1024 * 1024;
-        let mut decoded = Vec::new();
-        flate2::read::GzDecoder::new(&bytes[..])
-            .take(MAX + 1)
-            .read_to_end(&mut decoded)?;
-        ensure!(
-            decoded.len() as u64 <= MAX,
-            "oversized registry metadata for {name}"
-        );
-        Ok(decoded)
+        fs::read(&self.files[name]).with_context(|| format!("reading registry metadata for {name}"))
     }
 }
 

@@ -20,7 +20,7 @@ pub use publication::recover;
 pub use resolve::outdated;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, fmt::Write as _, fs, io::Write, path::Path, process::Command};
+use std::{collections::BTreeMap, fmt::Write as _, fs, io::Write, path::Path};
 
 pub const NAME: &str = "jsloom";
 pub const LOCK: &str = "jsloom.lock";
@@ -51,51 +51,15 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn registry_client() -> Command {
-    let mut command = Command::new("curl");
-    command.args([
-        "-q",
-        "--proto",
-        "=https",
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--globoff",
-        "--max-time",
-        "120",
-        "--max-filesize",
-        "134217728",
-        "--header",
-        "Accept: application/vnd.npm.install-v1+json",
-    ]);
-    command
-}
-
 fn download_batch<'a>(
     dir: &Path,
-    urls: impl ExactSizeIterator<Item = &'a str>,
+    urls: impl ExactSizeIterator<Item = &'a str> + Send,
     metadata: bool,
 ) -> Result<()> {
-    let mut command = registry_client();
-    command.current_dir(dir);
-    if metadata {
-        command.args(["--header", "Accept-Encoding: gzip"]);
-    }
-    if urls.len() > 1 {
-        command.args(["--parallel", "--parallel-max", "48", "--fail-early"]);
-    }
-    for (i, url) in urls.enumerate() {
-        ensure!(
-            url.starts_with("https://registry.npmjs.org/"),
-            "unsupported registry"
-        );
-        command.arg("--output").arg(i.to_string()).arg(url);
-    }
-    let status = command
-        .status()
-        .context("running curl for registry downloads")?;
-    ensure!(status.success(), "registry download failed ({status})");
-    Ok(())
+    let workers = urls.len().min(32);
+    crate::parallel::for_each(urls.enumerate(), workers, |(i, url)| {
+        crate::download::registry(url, &dir.join(i.to_string()), metadata)
+    })
 }
 
 fn read(root: &Path, file: &str) -> Result<Vec<u8>> {

@@ -2,8 +2,11 @@ mod backend;
 mod cli;
 mod dashboard;
 mod discovery;
+mod download;
 mod gc;
 mod isolate;
+#[cfg(target_os = "linux")]
+mod linux;
 mod manager;
 mod native;
 mod node;

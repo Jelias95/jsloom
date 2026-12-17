@@ -164,7 +164,7 @@ impl<'a> Request<'a> {
         let release = self.release(&package, stage.path())?;
         eprintln!("jsl: installing {}@{}", self.name, release.version);
         let archive = stage.path().join("runtime.tgz");
-        download(&release.dist.tarball, &archive)?;
+        crate::download::registry(&release.dist.tarball, &archive, false)?;
         release.verify(&archive)?;
         if let Some(hash) = self.checksum {
             super::verify(&archive, hash)?;
@@ -173,6 +173,8 @@ impl<'a> Request<'a> {
         let bin = installed.join("node_modules/.bin");
         fs::create_dir_all(&bin)?;
         unpack(&archive, &bin, self.name)?;
+        #[cfg(target_os = "linux")]
+        crate::linux::prepare(home, &bin.join(self.name))?;
         fs::write(bin.join(".jsloom-version"), &release.version)?;
         fs::rename(installed, &dest)?;
         Ok(self.manager(dest.join("node_modules/.bin"), &release.version))
@@ -182,7 +184,7 @@ impl<'a> Request<'a> {
         let path = stage.join("metadata.json");
         let base = format!("https://registry.npmjs.org/{package}");
         let release: Release = if Version::parse(self.version).is_ok() {
-            download(&format!("{base}/{}", self.version), &path)?;
+            crate::download::registry(&format!("{base}/{}", self.version), &path, true)?;
             serde_json::from_slice(&fs::read(path)?)?
         } else {
             #[derive(Deserialize)]
@@ -190,7 +192,7 @@ impl<'a> Request<'a> {
                 #[serde(borrow)]
                 versions: HashMap<&'a str, &'a serde_json::value::RawValue>,
             }
-            download(&base, &path)?;
+            crate::download::registry(&base, &path, true)?;
             let bytes = fs::read(path)?;
             let metadata: Metadata<'_> = serde_json::from_slice(&bytes)?;
             let (_, record) = metadata
@@ -301,13 +303,8 @@ fn package(name: &str) -> Result<String> {
     if name == "bun" {
         let os = if cfg!(windows) { "windows" } else { os };
         let cpu = if arch == "arm64" { "aarch64" } else { arch };
-        let suffix = if platform::musl_host() { "-musl" } else { "" };
-        Ok(format!("@oven/bun-{os}-{cpu}{suffix}"))
+        Ok(format!("@oven/bun-{os}-{cpu}"))
     } else {
-        ensure!(
-            !platform::musl_host(),
-            "managed Deno downloads require glibc; install a matching system Deno (on Alpine: apk add deno) and use jsl sync without JSLOOM_MANAGED_ONLY"
-        );
         let suffix = if cfg!(target_os = "linux") {
             "-glibc"
         } else {
@@ -315,24 +312,6 @@ fn package(name: &str) -> Result<String> {
         };
         Ok(format!("@deno/{os}-{arch}{suffix}"))
     }
-}
-
-fn download(url: &str, path: &Path) -> Result<()> {
-    let status = Command::new("curl")
-        .args([
-            "-q",
-            "--proto",
-            "=https",
-            "-fsSL",
-            "-H",
-            "Accept: application/vnd.npm.install-v1+json",
-            "-o",
-        ])
-        .arg(path)
-        .arg(url)
-        .status()
-        .context("running curl")?;
-    super::check(status, "runtime download")
 }
 
 #[derive(Deserialize)]

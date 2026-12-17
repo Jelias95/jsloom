@@ -8,12 +8,9 @@ pub fn managed_only() -> bool {
 use anyhow::{Context, Result, bail, ensure};
 use node_semver::{Range, Version};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::Read,
     path::{Path, PathBuf},
-    process::Command,
     time::{Duration, SystemTime},
 };
 
@@ -24,6 +21,14 @@ const INDEX_URL: &str = "https://nodejs.org/dist/index.json";
 pub struct Node {
     pub bin: PathBuf,
     pub version: String,
+}
+
+impl Node {
+    pub fn libc(&self, home: &Path) -> &'static str {
+        crate::platform::runtime_libc(
+            crate::platform::musl_host() && self.bin.starts_with(runtime_root(home)),
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -285,38 +290,13 @@ fn stale(home: &Path) -> bool {
         .map_or(true, |age| age > INDEX_TTL)
 }
 
-fn curl(url: &str, dest: &Path) -> Result<()> {
-    let status = Command::new("curl")
-        .args([
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "-fsSL",
-            "--connect-timeout",
-            "20",
-            "--max-time",
-            "600",
-            "--retry",
-            "2",
-            "--retry-delay",
-            "2",
-            "-o",
-        ])
-        .arg(dest)
-        .arg(url)
-        .status()
-        .context("running curl; is it installed?")?;
-    ensure!(status.success(), "downloading {url} failed ({status})");
-    Ok(())
-}
-
 fn fetch_index(home: &Path) -> Result<Vec<Entry>> {
     let dir = home.join("cache/node");
     fs::create_dir_all(&dir)?;
     let staging = tempfile::Builder::new()
         .prefix(".index-")
         .tempfile_in(&dir)?;
-    curl(INDEX_URL, staging.path())?;
+    crate::download::file(INDEX_URL, staging.path())?;
     let entries = parse_index(&fs::read(staging.path())?)?;
     ensure!(!entries.is_empty(), "Node release index is empty");
     fs::rename(staging.path(), cache_path(home))?;
@@ -401,20 +381,6 @@ fn checksum(shasums: &str, file: &str) -> Option<String> {
     })
 }
 
-fn sha256(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        hash.update(&buf[..read]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
-
 fn lock(home: &Path) -> Result<File> {
     let path = home.join("runtimes/.lock");
     fs::create_dir_all(runtime_root(home))?;
@@ -442,34 +408,33 @@ fn install(home: &Path, version: &Version, lts: Option<&str>) -> Result<Node> {
     let tmp = staging.path();
     eprintln!("jsl: installing node v{value} ({target})");
     let archive = tmp.join(&file);
-    curl(&format!("{base}/{file}"), &archive)?;
+    crate::download::file(&format!("{base}/{file}"), &archive)?;
     let shasums = tmp.join("SHASUMS256.txt");
-    curl(&format!("{base}/SHASUMS256.txt"), &shasums)?;
+    crate::download::file(&format!("{base}/SHASUMS256.txt"), &shasums)?;
     let expected = checksum(&fs::read_to_string(&shasums)?, &file)
         .with_context(|| format!("no SHA-256 for {file} in SHASUMS256.txt"))?;
-    let actual = sha256(&archive)?;
-    ensure!(
-        actual == expected,
-        "SHA-256 mismatch for {file}: expected {expected}, got {actual}"
-    );
+    crate::download::verify(&archive, &expected)?;
     #[cfg(windows)]
-    let tar = PathBuf::from(std::env::var_os("SystemRoot").context("missing SystemRoot")?)
-        .join("System32/tar.exe");
+    {
+        let tar = PathBuf::from(std::env::var_os("SystemRoot").context("missing SystemRoot")?)
+            .join("System32/tar.exe");
+        let status = std::process::Command::new(tar)
+            .arg("-xf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(tmp)
+            .status()?;
+        ensure!(status.success(), "unpacking {file} failed ({status})");
+    }
     #[cfg(unix)]
-    let tar = "tar";
-    let status = Command::new(tar)
-        .arg(if cfg!(windows) { "-xf" } else { "-xzf" })
-        .arg(&archive)
-        .arg("-C")
-        .arg(tmp)
-        .status()
-        .context("running tar")?;
-    ensure!(status.success(), "unpacking {file} failed ({status})");
+    tar::Archive::new(flate2::read::GzDecoder::new(File::open(&archive)?)).unpack(tmp)?;
     let unpacked = tmp.join(format!("node-v{value}-{target}"));
     ensure!(
         complete(&bin_dir(&unpacked)),
         "incomplete Node distribution in {file}"
     );
+    #[cfg(target_os = "linux")]
+    crate::linux::prepare(home, &unpacked.join("bin/node"))?;
     let meta = serde_json::json!({ "version": value, "lts": lts });
     fs::write(unpacked.join(".jsloom.json"), serde_json::to_vec(&meta)?)?;
     let dest = runtime_dir(home, version);
@@ -546,10 +511,6 @@ fn resolve(home: &Path, spec: &str, allow_borrow: bool, allow_install: bool) -> 
         return Ok(node);
     }
     ensure!(allow_install, "Node {spec} not installed; run jsl sync");
-    ensure!(
-        !crate::platform::musl_host(),
-        "official Node Linux downloads require glibc; install a matching musl Node with npm and headers"
-    );
     let target = target()?.index;
     let entries = index(home)?;
     let version = pick(&entries, &parsed, target)
