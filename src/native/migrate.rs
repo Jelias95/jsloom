@@ -39,6 +39,14 @@ pub(super) fn import(root: &Path, manifest: &Value) -> Result<Lock> {
         "package-lock.json" | "npm-shrinkwrap.json" => {
             let mut packages = npm(&bytes)?;
             super::local::import(root, manifest, &mut packages)?;
+            for record in packages.values_mut() {
+                if let Some(Value::String(url)) = record.get_mut("resolved")
+                    && let std::borrow::Cow::Owned(canonical) =
+                        crate::download::mirror::canonical(url)?
+                {
+                    *url = canonical;
+                }
+            }
             packages
         }
         "pnpm-lock.yaml" => pnpm::import(&bytes, manifest)?,

@@ -121,6 +121,7 @@ fn command_with_paths(
         .env("BUN_INSTALL_CACHE_DIR", home.join("cache/bun"))
         .env("npm_config_audit", "false")
         .env("npm_config_fund", "false");
+    crate::download::configure(&mut cmd)?;
     Ok(cmd)
 }
 

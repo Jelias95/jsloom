@@ -40,8 +40,11 @@ fn select(name: &str, constraints: &[node_semver::Range], data: &Metadata<'_>) -
         .get("dist")
         .and_then(Value::as_object)
         .context("missing distribution metadata")?;
-    let mut record =
-        json!({"version":version,"resolved":dist.get("tarball"),"integrity":dist.get("integrity")});
+    let url = dist
+        .get("tarball")
+        .and_then(Value::as_str)
+        .context("missing registry tarball URL")?;
+    let mut record = json!({"version":version,"resolved":crate::download::mirror::canonical(url)?,"integrity":dist.get("integrity")});
     for field in [
         "dependencies",
         "optionalDependencies",

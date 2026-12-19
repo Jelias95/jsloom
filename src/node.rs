@@ -277,12 +277,19 @@ fn runtime_root(home: &Path) -> PathBuf {
     home.join("runtimes/node")
 }
 
-fn cache_path(home: &Path) -> PathBuf {
-    home.join("cache/node/index.json")
+fn cache_path(home: &Path) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let dir = home.join("cache/node");
+    let url = crate::download::mirror::endpoint(INDEX_URL)?;
+    Ok(if url == INDEX_URL {
+        dir.join("index.json")
+    } else {
+        dir.join(format!("index-{:x}.json", Sha256::digest(url.as_bytes())))
+    })
 }
 
-fn stale(home: &Path) -> bool {
-    let Ok(modified) = fs::metadata(cache_path(home)).and_then(|meta| meta.modified()) else {
+fn stale(path: &Path) -> bool {
+    let Ok(modified) = fs::metadata(path).and_then(|meta| meta.modified()) else {
         return true;
     };
     SystemTime::now()
@@ -290,32 +297,33 @@ fn stale(home: &Path) -> bool {
         .map_or(true, |age| age > INDEX_TTL)
 }
 
-fn fetch_index(home: &Path) -> Result<Vec<Entry>> {
-    let dir = home.join("cache/node");
-    fs::create_dir_all(&dir)?;
+fn fetch_index(path: &Path) -> Result<Vec<Entry>> {
+    let dir = path.parent().context("missing Node cache directory")?;
+    fs::create_dir_all(dir)?;
     let staging = tempfile::Builder::new()
         .prefix(".index-")
-        .tempfile_in(&dir)?;
+        .tempfile_in(dir)?;
     crate::download::file(INDEX_URL, staging.path())?;
     let entries = parse_index(&fs::read(staging.path())?)?;
     ensure!(!entries.is_empty(), "Node release index is empty");
-    fs::rename(staging.path(), cache_path(home))?;
+    fs::rename(staging.path(), path)?;
     Ok(entries)
 }
 
 fn index(home: &Path) -> Result<Vec<Entry>> {
+    let path = cache_path(home)?;
     let load = || {
-        fs::read(cache_path(home))
+        fs::read(&path)
             .ok()
             .filter(|bytes| !bytes.is_empty())
             .and_then(|bytes| parse_index(&bytes).ok())
     };
-    if !stale(home)
+    if !stale(&path)
         && let Some(entries) = load()
     {
         return Ok(entries);
     }
-    match fetch_index(home) {
+    match fetch_index(&path) {
         Ok(entries) => Ok(entries),
         Err(err) => load().with_context(|| format!("resolving Node releases: {err:#}")),
     }
@@ -470,31 +478,33 @@ pub fn local(home: &Path, spec: &str) -> Result<Option<Node>> {
         home.display()
     );
     let parsed = parse_spec(spec)?;
-    Ok(selection(home, spec, &parsed, !managed_only(), false))
+    selection(home, spec, &parsed, !managed_only(), false)
 }
 
-fn selection(home: &Path, request: &str, spec: &Spec, borrow: bool, probe: bool) -> Option<Node> {
-    if let Some(version) = exact_version(request) {
-        if let Some(node) = locate(home, &version) {
-            return Some(node);
-        }
-    } else if let Some(version) = pick(&scan(home), spec, "")
-        && let Some(node) = locate(home, &version)
-    {
-        return highest(
-            Some((version, node)),
-            if borrow {
-                external::resolve_versioned(home, spec, probe)
-            } else {
-                None
-            },
-        );
-    }
-    if borrow {
-        external::resolve_versioned(home, spec, probe).map(|(_, node)| node)
+fn selection(
+    home: &Path,
+    request: &str,
+    spec: &Spec,
+    borrow: bool,
+    probe: bool,
+) -> Result<Option<Node>> {
+    let exact = exact_version(request);
+    let pinned = exact.is_some();
+    let managed = exact
+        .or_else(|| pick(&scan(home), spec, ""))
+        .and_then(|version| locate(home, &version).map(|node| (version, node)));
+    let external = if borrow && !(pinned && managed.is_some()) {
+        external::resolve_versioned(home, spec, probe)
     } else {
         None
+    };
+    let Some(mut node) = highest(managed, external) else {
+        return Ok(None);
+    };
+    if node.bin.starts_with(runtime_root(home)) {
+        node.bin = crate::platform::managed_bin(home, node.bin, "node", probe)?;
     }
+    Ok(Some(node))
 }
 
 fn resolve(home: &Path, spec: &str, allow_borrow: bool, allow_install: bool) -> Result<Node> {
@@ -504,10 +514,7 @@ fn resolve(home: &Path, spec: &str, allow_borrow: bool, allow_install: bool) -> 
         home.display()
     );
     let parsed = parse_spec(spec)?;
-    if let Some(node) = selection(home, spec, &parsed, allow_borrow, true) {
-        if node.bin.starts_with(runtime_root(home)) {
-            crate::used_runtime(crate::platform::node_root(&node.bin)?);
-        }
+    if let Some(node) = selection(home, spec, &parsed, allow_borrow, true)? {
         return Ok(node);
     }
     ensure!(allow_install, "Node {spec} not installed; run jsl sync");
@@ -515,11 +522,13 @@ fn resolve(home: &Path, spec: &str, allow_borrow: bool, allow_install: bool) -> 
     let entries = index(home)?;
     let version = pick(&entries, &parsed, target)
         .with_context(|| format!("no stable Node release matches {spec:?}"))?;
-    if let Some(node) = installed(home, &version) {
+    if let Some(mut node) = locate(home, &version) {
+        node.bin = crate::platform::managed_bin(home, node.bin, "node", true)?;
         return Ok(node);
     }
     let _lock = lock(home)?;
-    if let Some(node) = installed(home, &version) {
+    if let Some(mut node) = locate(home, &version) {
+        node.bin = crate::platform::managed_bin(home, node.bin, "node", true)?;
         return Ok(node);
     }
     let lts = entries

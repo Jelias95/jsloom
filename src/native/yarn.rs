@@ -75,7 +75,8 @@ fn parse(text: &str) -> Result<BTreeMap<String, Value>> {
                 .next()
                 .unwrap();
             ensure!(
-                raw == url || raw == url.replace("registry.npmjs.org/", "registry.yarnpkg.com/"),
+                crate::download::mirror::canonical(raw)? == url
+                    || raw == url.replace("registry.npmjs.org/", "registry.yarnpkg.com/"),
                 "non-registry Yarn source for {selector}"
             );
             let mut resolved = record.clone();

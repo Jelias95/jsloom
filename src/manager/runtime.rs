@@ -151,7 +151,8 @@ impl<'a> Request<'a> {
             .write(true)
             .open(root.join(format!(".{}.lock", self.name)))?;
         lock.lock()?;
-        if let Some(pm) = self.installed(home) {
+        if let Some(mut pm) = self.installed(home) {
+            pm.bin = platform::managed_bin(home, pm.bin, self.name, true)?;
             return Ok(pm);
         }
         let dest = root.join(self.key());
@@ -183,7 +184,7 @@ impl<'a> Request<'a> {
     fn release(&self, package: &str, stage: &Path) -> Result<Release> {
         let path = stage.join("metadata.json");
         let base = format!("https://registry.npmjs.org/{package}");
-        let release: Release = if Version::parse(self.version).is_ok() {
+        let mut release: Release = if Version::parse(self.version).is_ok() {
             crate::download::registry(&format!("{base}/{}", self.version), &path, true)?;
             serde_json::from_slice(&fs::read(path)?)?
         } else {
@@ -206,11 +207,17 @@ impl<'a> Request<'a> {
                 .context("no matching runtime release")?;
             serde_json::from_str(record.get())?
         };
+        let leaf = package
+            .rsplit('/')
+            .next()
+            .context("missing runtime package")?;
+        let expected = format!("{base}/-/{leaf}-{}.tgz", release.version);
         ensure!(
             self.range.satisfies(&Version::parse(&release.version)?)
-                && release.dist.tarball.starts_with(&format!("{base}/-/")),
+                && crate::download::mirror::canonical(&release.dist.tarball)? == expected,
             "unexpected runtime release"
         );
+        release.dist.tarball = expected;
         Ok(release)
     }
 }
@@ -218,15 +225,17 @@ impl<'a> Request<'a> {
 impl Manager {
     pub fn local_runtime(home: &Path, spec: &str) -> Option<Self> {
         let request = Request::parse(spec).ok()?;
-        request
-            .installed(home)
-            .or_else(|| request.external(home, false))
+        if let Some(mut pm) = request.installed(home) {
+            pm.bin = platform::managed_bin(home, pm.bin, request.name, false).ok()?;
+            return Some(pm);
+        }
+        request.external(home, false)
     }
 
     pub fn runtime(home: &Path, spec: &str, allow_install: bool) -> Result<Self> {
         let request = Request::parse(spec)?;
-        if let Some(pm) = request.installed(home) {
-            crate::used_runtime(pm.bin.ancestors().nth(2).context("missing runtime root")?);
+        if let Some(mut pm) = request.installed(home) {
+            pm.bin = platform::managed_bin(home, pm.bin, request.name, true)?;
             return Ok(pm);
         }
         if let Some(pm) = request.external(home, true) {

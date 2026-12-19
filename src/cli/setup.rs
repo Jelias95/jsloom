@@ -108,6 +108,7 @@ pub fn init(home: &Path, cwd: &Path, plan: Init<'_>) -> Result<()> {
         let spec = project::runtime_spec(cwd, manager)?;
         let pm = Manager::runtime(home, &spec, true)?;
         let mut cmd = Command::new(manager::executable(&pm.bin, manager));
+        crate::download::configure(&mut cmd)?;
         cmd.current_dir(cwd).arg("init");
         if manager == "deno" {
             cmd.arg("--empty");

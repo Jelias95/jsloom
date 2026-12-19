@@ -23,7 +23,18 @@ main() {
     esac
     asset=jsl-$os-$arch
     version=${JSLOOM_VERSION:-}
-    release=https://github.com/Jelias95/jsloom/releases
+    release=https://github.com
+    if [ -n "${JSLOOM_MIRROR:-}" ]; then
+        case $JSLOOM_MIRROR in
+            *'@'*|*'?'*|*'#'*|*\\*|https:///*) fail 'Expected an HTTPS mirror without credentials, query or fragment.' ;;
+            https://?*) release=${JSLOOM_MIRROR%/}/github.com ;;
+            *) fail 'Expected JSLOOM_MIRROR=https://host/path.' ;;
+        esac
+    fi
+    if [ -n "${JSLOOM_PROXY:-}" ]; then export https_proxy="$JSLOOM_PROXY"; fi
+    if [ -n "${JSLOOM_NO_PROXY:-}" ]; then export no_proxy="$JSLOOM_NO_PROXY"; fi
+    if [ -n "${JSLOOM_CA_BUNDLE:-}" ]; then export CURL_CA_BUNDLE="$JSLOOM_CA_BUNDLE"; fi
+    release=$release/Jelias95/jsloom/releases
     if [ -n "$version" ]; then
         version=${version#v}
         case $version in *[!0-9.]*) fail 'Expected JSLOOM_VERSION=x.y.z.' ;; esac
