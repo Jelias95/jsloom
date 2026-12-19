@@ -62,7 +62,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [agents, native, proofs, runtimes, node_selection]
+        suite: [agents, native, proofs, runtimes, node_selection, network]
     steps:
       - *checkout
       - &node

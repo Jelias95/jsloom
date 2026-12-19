@@ -199,7 +199,9 @@ If the selected Node already bundles the exact pinned npm version, JSLoom uses i
 
 **Alpine and minimal Linux:** use the same `jsl init`, `jsl init bun` and `jsl init deno` commands. Native Node initialization creates the project immediately; the first command that needs Node provisions it. A compatible local tool can be reused. To preinstall a private version, run e.g. `jsl install deno@2.9.9`. No `apk`, `sudo` or shell activation needed.
 
-On musl, or if the upstream binary won't start with the system libraries, JSLoom downloads a shared private loader and libraries from [Distroless](https://github.com/GoogleContainerTools/distroless) and [patchelf](https://github.com/NixOS/patchelf). It verifies [pinned SHA-256 digests](src/linux.rs) and adjusts only the staged executable. Managed Linux runtimes use the glibc ABI for native addons. System runtimes and libraries are untouched. Keep `JSLOOM_HOME` at the same absolute path when reusing this cache across containers; the loader path is embedded in the executable.
+On musl, or if the upstream binary won't start with the system libraries, JSLoom downloads a shared private loader and libraries from [Distroless](https://github.com/GoogleContainerTools/distroless) and [patchelf](https://github.com/NixOS/patchelf). It verifies [pinned SHA-256 digests](src/linux.rs) and adjusts only the staged executable. Managed Linux runtimes use the glibc ABI for native addons. System runtimes and libraries are untouched.
+
+You can mount a warmed Linux runtime cache at different absolute `JSLOOM_HOME` paths on the same architecture, even offline. Linux embeds an absolute loader path. On first use at a new path, JSLoom needs write access and space for one copy of each affected executable. The original executable and shared libraries stay in place. This doesn't relocate registered checkouts or shell activation; rerun `jsl env` for the new path.
 
 `deno.json` and `deno.jsonc` work without `package.json`. A Node manager pin or lock keeps the Node/Bun workflow. Otherwise an explicit Deno workspace selects Deno, including its package-only members. In standalone mixed projects, package scripts take precedence over automatic Deno detection. Use `--manager deno` to select Deno explicitly where no manager is pinned. Use `sync` and `run`, not native migration or `prepare`. `jsl node`, `jsl x` and `jsl tool` explicitly request Node even in a Deno or Bun project.
 
@@ -292,6 +294,30 @@ jsl export --manager pnpm --output-dir ../target
 
 Export writes a lockfile, not the manifest or dependencies. It never overwrites a file or switches the current backend. Supported targets are npm, pnpm and Yarn Classic. Local links and `npm:package@range` aliases require npm export. Preserve the relative layout for local libraries.
 
+## Proxies and mirrors
+
+No project files required. Set only what you need in your shell or CI environment:
+
+```sh
+export HTTPS_PROXY=http://proxy.example.org:8080
+export NO_PROXY=mirror.example.org,.internal.example.org
+export JSLOOM_NODE_MIRROR=https://mirror.example.org/node/dist
+export JSLOOM_REGISTRY=https://mirror.example.org/npm/
+```
+
+| Setting | JSLoom downloads |
+|---|---|
+| `JSLOOM_PROXY` | Overrides `HTTPS_PROXY`, `ALL_PROXY`, then `HTTP_PROXY` (lowercase variants first). Supports HTTP CONNECT, HTTPS and SOCKS proxies. |
+| `JSLOOM_NO_PROXY` | Overrides `no_proxy` / `NO_PROXY`. Comma-separated exact hosts, `.example.org` for subdomains, or `*` for all hosts. |
+| `JSLOOM_CA_BUNDLE` | Absolute path to a PEM bundle, otherwise `SSL_CERT_FILE`. Replaces the built-in roots; include all required CAs. |
+| `JSLOOM_NODE_MIRROR` | Node distribution directory containing `index.json` and `v*/`. Also recognizes `NVM_NODEJS_ORG_MIRROR` and `FNM_NODE_DIST_MIRROR`. |
+| `JSLOOM_REGISTRY` | npm-compatible mirror for native packages and managed Bun and Deno archives. Also recognizes `npm_config_registry` and `NPM_CONFIG_REGISTRY`. |
+| `JSLOOM_MIRROR` | One gateway for all JSLoom downloads, including private Linux libraries. `https://cache.example.org/public` maps `https://nodejs.org/dist/index.json` to `https://cache.example.org/public/nodejs.org/dist/index.json`. |
+
+Service-specific `JSLOOM_*` URLs win over the gateway, then inherited settings. Use trusted HTTPS bases without credentials, query strings or fragments. JSLoom doesn't retry a failed mirror at the original host. Checksums and lock integrity still apply, but a mirror serving both metadata and archives is a trust source. Native locks keep canonical npm URLs; this isn't private registry authentication.
+
+JSLoom passes explicit proxy, CA and registry settings to delegated tools through their environment. Their own lock URLs, credentials and network policies still apply. Both release installers accept `JSLOOM_MIRROR` and `JSLOOM_PROXY` once the script is running. The shell installer uses curl and also accepts `JSLOOM_NO_PROXY` and `JSLOOM_CA_BUNDLE`; PowerShell uses system certificate trust.
+
 ## Storage
 
 By default, data lives in `$XDG_DATA_HOME/jsloom` or `~/.local/share/jsloom` on Unix and `%LOCALAPPDATA%\jsloom` on Windows. Override it with an absolute `JSLOOM_HOME`. Runtimes, managers, caches, registry and leases are shared by commands using that home. Each checkout has its own installed tree.
@@ -367,7 +393,7 @@ python3 -B bench/resolve.py --binary "$JSLOOM_BIN" --baseline /path/to/older/jsl
 
 Integration tests need Git, Python 3 and a real Node distribution with npm. The [migration matrix](tests/managers.py) additionally needs network access and the selected tools on `PATH`; see the [CI workflow](.github/workflows/ci.yml) for versions.
 
-`python tests/desktop.py /path/to/jsl` exercises managed Node, shims, npm, migration, offline installs, hardlink cleanup, script arguments, package executables, sleep and rollback in a temporary project. It also launches Bun, pnpm and Deno and checks local and inherited Deno tasks from a workspace member. Alpine jobs cover both system runtime reuse and [rootless startup](tests/rootless.sh) on a read-only image with no runtimes, followed by a disconnected run.
+`python tests/desktop.py /path/to/jsl` exercises managed Node, shims, npm, migration, offline installs, hardlink cleanup, script arguments, package executables, sleep and rollback in a temporary project. It also launches Bun, pnpm and Deno and checks local and inherited Deno tasks from a workspace member. Alpine jobs cover both system runtime reuse and [rootless startup](tests/rootless.sh) on a read-only image with no runtimes, followed by a disconnected run at a different mount path. [Network tests](tests/network.py) use local HTTPS and CONNECT servers and require OpenSSL on Linux x64.
 
 For the same targeted mutation check as CI, install [cargo-mutants](https://github.com/sourcefrog/cargo-mutants) 27.1.0 and run `bash tests/mutations.sh` on Linux. It mutates initialization choices, Node version selection, dependency lookup, platform selection, name validation and Bun lock import, then runs the Rust tests. Inspect surviving changes in `mutants.out/` and add a behavioral assertion or simplify redundant code. The gate covers these decisions, not every branch in the CLI.
 
