@@ -216,11 +216,13 @@ jobs:
           exercise() {
             docker run --rm --read-only --user "$(id -u):$(id -g)" \
               --network "$1" --tmpfs /tmp:exec -e HOME=/work \
+              -e "JSLOOM_HOME=/work/$3" \
               -v "$work:/work" -v "$PWD/$ASSET:/usr/local/bin/jsl:ro" \
               -v "$PWD/tests/rootless.sh:/test.sh:ro" alpine:3.25 sh /test.sh "$2"
           }
-          exercise bridge cold
-          exercise none offline
+          exercise bridge cold 'tool home'
+          mv "$work/tool home" "$work/relocated cache"
+          exercise none offline 'relocated cache'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.asset }}

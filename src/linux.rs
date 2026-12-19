@@ -1,3 +1,6 @@
+mod relocate;
+pub use relocate::{activate, selected_bin};
+
 use crate::{download, parallel, platform};
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
@@ -71,20 +74,18 @@ fn extract(archive: &Path, dir: &Path, loader: &str) -> Result<()> {
     Ok(())
 }
 
-fn libraries(home: &Path, bundle: &Bundle) -> Result<PathBuf> {
-    let root = home.join("runtimes");
+fn library_dir(home: &Path, bundle: &Bundle) -> PathBuf {
     let mut key = Sha256::new();
     for digest in bundle.digests {
         key.update(digest);
     }
-    let dir = root.join(format!(".linux-{:x}", key.finalize()));
-    ensure!(
-        !dir.as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .any(|b| matches!(b, b':' | b'$' | b';')),
-        "private Linux loader paths cannot contain ':', ';' or '$'"
-    );
+    home.join("runtimes")
+        .join(format!(".linux-{:x}", key.finalize()))
+}
+
+fn libraries(home: &Path, bundle: &Bundle) -> Result<PathBuf> {
+    let root = home.join("runtimes");
+    let dir = library_dir(home, bundle);
     let lock = File::options()
         .write(true)
         .create(true)
@@ -123,26 +124,42 @@ fn libraries(home: &Path, bundle: &Bundle) -> Result<PathBuf> {
     Ok(dir)
 }
 
+fn probe(home: &Path, binary: &Path) -> io::Result<std::process::Output> {
+    Command::new(binary)
+        .env_clear()
+        .current_dir(home)
+        .arg("--version")
+        .output()
+}
+
 pub fn prepare(home: &Path, binary: &Path) -> Result<()> {
-    let probe = || {
-        Command::new(binary)
-            .env_clear()
-            .current_dir(home)
-            .arg("--version")
-            .output()
-    };
-    if !platform::musl_host() && probe().is_ok_and(|out| out.status.success()) {
+    let marker = binary.with_file_name(".jsloom-loader");
+    if !platform::musl_host() && probe(home, binary).is_ok_and(|out| out.status.success()) {
+        fs::write(marker, [])?;
         return Ok(());
     }
     let bundle = bundle()?;
     let dir = libraries(home, &bundle).context("provisioning private Linux runtime libraries")?;
+    bind(home, binary, &dir, bundle.loader)?;
+    fs::write(marker, dir.as_os_str().as_encoded_bytes())?;
+    Ok(())
+}
+
+fn bind(home: &Path, binary: &Path, dir: &Path, loader: &str) -> Result<()> {
+    ensure!(
+        !dir.as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|b| matches!(b, b':' | b'$' | b';')),
+        "private Linux loader paths cannot contain ':', ';' or '$'"
+    );
     let status = Command::new(dir.join("patchelf"))
         .arg("--set-interpreter")
-        .arg(dir.join(bundle.loader))
+        .arg(dir.join(loader))
         // Native addons need the same transitive library search path as the runtime.
         .arg("--force-rpath")
         .arg("--set-rpath")
-        .arg(&dir)
+        .arg(dir)
         .arg(binary)
         .current_dir(home)
         .status()?;
@@ -150,7 +167,7 @@ pub fn prepare(home: &Path, binary: &Path) -> Result<()> {
         status.success(),
         "configuring private runtime loader failed: {status}"
     );
-    let output = probe().with_context(|| format!("starting {}", binary.display()))?;
+    let output = probe(home, binary).with_context(|| format!("starting {}", binary.display()))?;
     ensure!(
         output.status.success(),
         "{} failed its startup check ({}): {}",

@@ -9,7 +9,7 @@ for tool in curl node npm deno bun; do
     fi
 done
 cd "$HOME"
-export JSLOOM_HOME="$HOME/tool home"
+export JSLOOM_HOME="${JSLOOM_HOME:-$HOME/tool home}"
 if [ "$1" = cold ]; then
     mkdir native web app
     jsl -C native init
@@ -30,6 +30,8 @@ if [ "$1" = cold ]; then
 else
     jsl -C native sync --offline
     jsl -C app sync --offline
+    jsl -C native env >/dev/null
+    "$JSLOOM_HOME/shims/npm" --version
 fi
 [ "$(jsl -C native node -v)" = v24.14.0 ]
 [ "$(jsl -C native node -p 'require("rollup").VERSION')" = 4.52.4 ]

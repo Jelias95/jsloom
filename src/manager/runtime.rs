@@ -151,7 +151,8 @@ impl<'a> Request<'a> {
             .write(true)
             .open(root.join(format!(".{}.lock", self.name)))?;
         lock.lock()?;
-        if let Some(pm) = self.installed(home) {
+        if let Some(mut pm) = self.installed(home) {
+            pm.bin = platform::managed_bin(home, pm.bin, self.name, true)?;
             return Ok(pm);
         }
         let dest = root.join(self.key());
@@ -218,15 +219,17 @@ impl<'a> Request<'a> {
 impl Manager {
     pub fn local_runtime(home: &Path, spec: &str) -> Option<Self> {
         let request = Request::parse(spec).ok()?;
-        request
-            .installed(home)
-            .or_else(|| request.external(home, false))
+        if let Some(mut pm) = request.installed(home) {
+            pm.bin = platform::managed_bin(home, pm.bin, request.name, false).ok()?;
+            return Some(pm);
+        }
+        request.external(home, false)
     }
 
     pub fn runtime(home: &Path, spec: &str, allow_install: bool) -> Result<Self> {
         let request = Request::parse(spec)?;
-        if let Some(pm) = request.installed(home) {
-            crate::used_runtime(pm.bin.ancestors().nth(2).context("missing runtime root")?);
+        if let Some(mut pm) = request.installed(home) {
+            pm.bin = platform::managed_bin(home, pm.bin, request.name, true)?;
             return Ok(pm);
         }
         if let Some(pm) = request.external(home, true) {

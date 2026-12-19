@@ -71,6 +71,28 @@ pub fn data_dir() -> Result<PathBuf> {
     }
 }
 
+pub fn managed_bin(home: &Path, bin: PathBuf, name: &str, activate: bool) -> Result<PathBuf> {
+    bin.strip_prefix(home)
+        .context("runtime outside JSLoom home")?;
+    if activate {
+        let root = if name == "node" {
+            node_root(&bin)?
+        } else {
+            bin.ancestors().nth(2).context("missing runtime root")?
+        };
+        crate::used_runtime(root);
+    }
+    #[cfg(target_os = "linux")]
+    let bin = if activate {
+        let mut path = bin;
+        crate::linux::activate(home, &mut path, name)?;
+        path
+    } else {
+        crate::linux::selected_bin(home, bin, name)
+    };
+    Ok(bin)
+}
+
 pub fn node_root(bin: &Path) -> Result<&Path> {
     #[cfg(windows)]
     return Ok(bin);

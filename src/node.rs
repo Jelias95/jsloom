@@ -470,31 +470,33 @@ pub fn local(home: &Path, spec: &str) -> Result<Option<Node>> {
         home.display()
     );
     let parsed = parse_spec(spec)?;
-    Ok(selection(home, spec, &parsed, !managed_only(), false))
+    selection(home, spec, &parsed, !managed_only(), false)
 }
 
-fn selection(home: &Path, request: &str, spec: &Spec, borrow: bool, probe: bool) -> Option<Node> {
-    if let Some(version) = exact_version(request) {
-        if let Some(node) = locate(home, &version) {
-            return Some(node);
-        }
-    } else if let Some(version) = pick(&scan(home), spec, "")
-        && let Some(node) = locate(home, &version)
-    {
-        return highest(
-            Some((version, node)),
-            if borrow {
-                external::resolve_versioned(home, spec, probe)
-            } else {
-                None
-            },
-        );
-    }
-    if borrow {
-        external::resolve_versioned(home, spec, probe).map(|(_, node)| node)
+fn selection(
+    home: &Path,
+    request: &str,
+    spec: &Spec,
+    borrow: bool,
+    probe: bool,
+) -> Result<Option<Node>> {
+    let exact = exact_version(request);
+    let pinned = exact.is_some();
+    let managed = exact
+        .or_else(|| pick(&scan(home), spec, ""))
+        .and_then(|version| locate(home, &version).map(|node| (version, node)));
+    let external = if borrow && !(pinned && managed.is_some()) {
+        external::resolve_versioned(home, spec, probe)
     } else {
         None
+    };
+    let Some(mut node) = highest(managed, external) else {
+        return Ok(None);
+    };
+    if node.bin.starts_with(runtime_root(home)) {
+        node.bin = crate::platform::managed_bin(home, node.bin, "node", probe)?;
     }
+    Ok(Some(node))
 }
 
 fn resolve(home: &Path, spec: &str, allow_borrow: bool, allow_install: bool) -> Result<Node> {
@@ -504,10 +506,7 @@ fn resolve(home: &Path, spec: &str, allow_borrow: bool, allow_install: bool) -> 
         home.display()
     );
     let parsed = parse_spec(spec)?;
-    if let Some(node) = selection(home, spec, &parsed, allow_borrow, true) {
-        if node.bin.starts_with(runtime_root(home)) {
-            crate::used_runtime(crate::platform::node_root(&node.bin)?);
-        }
+    if let Some(node) = selection(home, spec, &parsed, allow_borrow, true)? {
         return Ok(node);
     }
     ensure!(allow_install, "Node {spec} not installed; run jsl sync");
@@ -515,11 +514,13 @@ fn resolve(home: &Path, spec: &str, allow_borrow: bool, allow_install: bool) -> 
     let entries = index(home)?;
     let version = pick(&entries, &parsed, target)
         .with_context(|| format!("no stable Node release matches {spec:?}"))?;
-    if let Some(node) = installed(home, &version) {
+    if let Some(mut node) = locate(home, &version) {
+        node.bin = crate::platform::managed_bin(home, node.bin, "node", true)?;
         return Ok(node);
     }
     let _lock = lock(home)?;
-    if let Some(node) = installed(home, &version) {
+    if let Some(mut node) = locate(home, &version) {
+        node.bin = crate::platform::managed_bin(home, node.bin, "node", true)?;
         return Ok(node);
     }
     let lts = entries
