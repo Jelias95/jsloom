@@ -1,22 +1,54 @@
+pub mod mirror;
+mod transport;
+
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
+    env,
     fs::File,
     io::{self, Read},
     path::Path,
-    sync::LazyLock,
-    time::Duration,
 };
 
-static CLIENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
-    ureq::Agent::config_builder()
-        .https_only(true)
-        .timeout_connect(Some(Duration::from_secs(20)))
-        .timeout_global(Some(Duration::from_secs(600)))
-        .max_idle_connections_per_host(16)
-        .build()
-        .into()
-});
+fn setting(names: &[&str]) -> Result<Option<String>> {
+    for name in names {
+        match env::var(name) {
+            Ok(value) if !value.trim().is_empty() => return Ok(Some(value)),
+            Err(env::VarError::NotUnicode(_)) => anyhow::bail!("{name} must be UTF-8"),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+pub fn configure(cmd: &mut std::process::Command) -> Result<()> {
+    if let Some(proxy) = env::var_os("JSLOOM_PROXY").filter(|p| !p.is_empty()) {
+        for key in ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"] {
+            cmd.env(key, &proxy);
+        }
+    }
+    if let Some(bypass) = env::var_os("JSLOOM_NO_PROXY") {
+        cmd.env("NO_PROXY", &bypass).env("no_proxy", bypass);
+    }
+    if let Some(path) = env::var_os("JSLOOM_CA_BUNDLE").filter(|p| !p.is_empty()) {
+        cmd.env("SSL_CERT_FILE", &path)
+            .env("NODE_EXTRA_CA_CERTS", &path)
+            .env("DENO_CERT", path);
+    }
+    if (env::var_os("JSLOOM_REGISTRY").is_some() || env::var_os("JSLOOM_MIRROR").is_some())
+        && let Some(base) = mirror::registry()?
+    {
+        for key in [
+            "npm_config_registry",
+            "NPM_CONFIG_REGISTRY",
+            "BUN_CONFIG_REGISTRY",
+            "YARN_NPM_REGISTRY_SERVER",
+        ] {
+            cmd.env(key, base);
+        }
+    }
+    Ok(())
+}
 
 pub fn file(url: &str, dest: &Path) -> Result<()> {
     transfer(url, dest, false, 256 << 20)
@@ -31,7 +63,8 @@ pub fn registry(url: &str, dest: &Path, metadata: bool) -> Result<()> {
 }
 
 fn transfer(url: &str, dest: &Path, metadata: bool, limit: u64) -> Result<()> {
-    let mut request = CLIENT.get(url);
+    let endpoint = mirror::endpoint(url)?;
+    let mut request = transport::client()?.get(endpoint.as_ref());
     if metadata {
         request = request
             .header("Accept", "application/vnd.npm.install-v1+json")

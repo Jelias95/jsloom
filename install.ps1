@@ -6,7 +6,18 @@
     if ($arch -ne 'AMD64') { throw 'JSLoom for Windows requires x64.' }
 
     $asset = 'jsl-windows-x86_64.exe'
-    $release = 'https://github.com/Jelias95/jsloom/releases'
+    $release = 'https://github.com'
+    if ($env:JSLOOM_MIRROR) {
+        $mirror = $env:JSLOOM_MIRROR
+        if ($mirror -notmatch '^https://[^/]' -or $mirror -match '[@?#\\]' -or
+            ![Uri]::IsWellFormedUriString($mirror, [UriKind]::Absolute)) {
+            throw 'Expected an HTTPS mirror without credentials, query or fragment.'
+        }
+        $release = $mirror.TrimEnd('/') + '/github.com'
+    }
+    $release += '/Jelias95/jsloom/releases'
+    $network = @{}
+    if ($env:JSLOOM_PROXY) { $network.Proxy = $env:JSLOOM_PROXY }
     $version = $env:JSLOOM_VERSION -replace '^v', ''
     if ($version) {
         if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected JSLOOM_VERSION=x.y.z.' }
@@ -28,8 +39,8 @@
     try {
         $sums = Join-Path $tmp 'SHA256SUMS'
         $exe = Join-Path $tmp $asset
-        Invoke-WebRequest -UseBasicParsing "$release/SHA256SUMS" -OutFile $sums
-        Invoke-WebRequest -UseBasicParsing "$release/$asset" -OutFile $exe
+        Invoke-WebRequest @network -UseBasicParsing "$release/SHA256SUMS" -OutFile $sums
+        Invoke-WebRequest @network -UseBasicParsing "$release/$asset" -OutFile $exe
         $pattern = '^([0-9a-f]{64})\s+' + [regex]::Escape($asset) + '$'
         $rows = @(Select-String -LiteralPath $sums -Pattern $pattern)
         if ($rows.Count -ne 1 -or (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $rows[0].Matches[0].Groups[1].Value) {

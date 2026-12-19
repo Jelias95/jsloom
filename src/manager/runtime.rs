@@ -184,7 +184,7 @@ impl<'a> Request<'a> {
     fn release(&self, package: &str, stage: &Path) -> Result<Release> {
         let path = stage.join("metadata.json");
         let base = format!("https://registry.npmjs.org/{package}");
-        let release: Release = if Version::parse(self.version).is_ok() {
+        let mut release: Release = if Version::parse(self.version).is_ok() {
             crate::download::registry(&format!("{base}/{}", self.version), &path, true)?;
             serde_json::from_slice(&fs::read(path)?)?
         } else {
@@ -207,11 +207,17 @@ impl<'a> Request<'a> {
                 .context("no matching runtime release")?;
             serde_json::from_str(record.get())?
         };
+        let leaf = package
+            .rsplit('/')
+            .next()
+            .context("missing runtime package")?;
+        let expected = format!("{base}/-/{leaf}-{}.tgz", release.version);
         ensure!(
             self.range.satisfies(&Version::parse(&release.version)?)
-                && release.dist.tarball.starts_with(&format!("{base}/-/")),
+                && crate::download::mirror::canonical(&release.dist.tarball)? == expected,
             "unexpected runtime release"
         );
+        release.dist.tarball = expected;
         Ok(release)
     }
 }

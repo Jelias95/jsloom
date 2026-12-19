@@ -105,6 +105,7 @@ pub fn dispatch(home: &Path, name: &str) -> Result<Command> {
     if matches!(name, "bun" | "deno") {
         let pm = Manager::runtime(home, pin, true)?;
         let mut cmd = Command::new(manager::executable(&pm.bin, name));
+        crate::download::configure(&mut cmd)?;
         cmd.args(env::args_os().skip(1));
         return Ok(cmd);
     }

@@ -277,12 +277,19 @@ fn runtime_root(home: &Path) -> PathBuf {
     home.join("runtimes/node")
 }
 
-fn cache_path(home: &Path) -> PathBuf {
-    home.join("cache/node/index.json")
+fn cache_path(home: &Path) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let dir = home.join("cache/node");
+    let url = crate::download::mirror::endpoint(INDEX_URL)?;
+    Ok(if url == INDEX_URL {
+        dir.join("index.json")
+    } else {
+        dir.join(format!("index-{:x}.json", Sha256::digest(url.as_bytes())))
+    })
 }
 
-fn stale(home: &Path) -> bool {
-    let Ok(modified) = fs::metadata(cache_path(home)).and_then(|meta| meta.modified()) else {
+fn stale(path: &Path) -> bool {
+    let Ok(modified) = fs::metadata(path).and_then(|meta| meta.modified()) else {
         return true;
     };
     SystemTime::now()
@@ -290,32 +297,33 @@ fn stale(home: &Path) -> bool {
         .map_or(true, |age| age > INDEX_TTL)
 }
 
-fn fetch_index(home: &Path) -> Result<Vec<Entry>> {
-    let dir = home.join("cache/node");
-    fs::create_dir_all(&dir)?;
+fn fetch_index(path: &Path) -> Result<Vec<Entry>> {
+    let dir = path.parent().context("missing Node cache directory")?;
+    fs::create_dir_all(dir)?;
     let staging = tempfile::Builder::new()
         .prefix(".index-")
-        .tempfile_in(&dir)?;
+        .tempfile_in(dir)?;
     crate::download::file(INDEX_URL, staging.path())?;
     let entries = parse_index(&fs::read(staging.path())?)?;
     ensure!(!entries.is_empty(), "Node release index is empty");
-    fs::rename(staging.path(), cache_path(home))?;
+    fs::rename(staging.path(), path)?;
     Ok(entries)
 }
 
 fn index(home: &Path) -> Result<Vec<Entry>> {
+    let path = cache_path(home)?;
     let load = || {
-        fs::read(cache_path(home))
+        fs::read(&path)
             .ok()
             .filter(|bytes| !bytes.is_empty())
             .and_then(|bytes| parse_index(&bytes).ok())
     };
-    if !stale(home)
+    if !stale(&path)
         && let Some(entries) = load()
     {
         return Ok(entries);
     }
-    match fetch_index(home) {
+    match fetch_index(&path) {
         Ok(entries) => Ok(entries),
         Err(err) => load().with_context(|| format!("resolving Node releases: {err:#}")),
     }
