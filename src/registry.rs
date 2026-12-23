@@ -102,12 +102,16 @@ fn standalone_spec(spec: &str) -> bool {
     spec.starts_with("bun@") || spec.starts_with("deno@")
 }
 
-fn selected_node(home: &Path, spec: &str) -> Result<Option<SelectedNode>> {
-    Ok(crate::node::local(home, spec)?.map(|node| SelectedNode {
+pub(crate) fn selected_node_from(home: &Path, node: crate::node::Node) -> SelectedNode {
+    SelectedNode {
         source: node_source(home, &node.bin),
         version: node.version,
         path: node.bin,
-    }))
+    }
+}
+
+fn selected_node(home: &Path, spec: &str) -> Result<Option<SelectedNode>> {
+    Ok(crate::node::local(home, spec)?.map(|node| selected_node_from(home, node)))
 }
 
 fn selected_tool(home: &Path, spec: &str) -> Option<SelectedRuntime> {

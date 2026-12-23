@@ -24,7 +24,7 @@ mod workspace;
 use anyhow::{Context, Result, ensure};
 use backend::{Checkout, Target};
 use clap::Parser;
-use cli::{Action, Cli, Tool, report, setup};
+use cli::{Action, Cli, Tool, report, setup, which};
 use project::{Edit, Install, Project};
 use registry::Registry;
 use session::{exclusive as project_lock, handoff, lease};
@@ -66,13 +66,18 @@ fn exit(status: ExitStatus) -> ExitCode {
     ExitCode::from(exit_code(status) as u8)
 }
 
-fn home() -> Result<PathBuf> {
+fn home_path() -> Result<PathBuf> {
     let home = if let Some(path) = env::var_os("JSLOOM_HOME") {
         PathBuf::from(path)
     } else {
         platform::data_dir()?.join("jsloom")
     };
     ensure!(home.is_absolute(), "JSLOOM_HOME must be absolute");
+    Ok(home)
+}
+
+fn home() -> Result<PathBuf> {
+    let home = home_path()?;
     fs::create_dir_all(&home)?;
     Ok(platform::canonicalize(home)?)
 }
@@ -111,13 +116,22 @@ fn run() -> Result<ExitCode> {
     }
     let cli = Cli::parse();
     let action = cli.action.unwrap_or(Action::Dashboard);
-    let home = home()?;
     if let Some(dir) = cli.directory {
         env::set_current_dir(&dir)
             .with_context(|| format!("selecting directory {}", dir.display()))?;
     }
     let cwd = env::current_dir()?;
     let preferred = cli.manager.as_deref();
+    if let Action::Which { tool, json } = &action {
+        let home = home_path()?;
+        let home = if home.try_exists()? {
+            platform::canonicalize(home)?
+        } else {
+            home
+        };
+        return which::run(&home, &cwd, preferred, tool, *json);
+    }
+    let home = home()?;
     let find = || Project::find(&cwd, preferred);
     if matches!(action, Action::Dashboard)
         && std::io::stdout().is_terminal()
@@ -171,6 +185,7 @@ fn run() -> Result<ExitCode> {
             cmd.args(args);
             return handoff(cmd, &[&usage]);
         }
+        Action::Which { .. } => unreachable!("handled before opening the store"),
         Action::Isolate {
             revision,
             offline,
