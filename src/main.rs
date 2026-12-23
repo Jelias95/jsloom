@@ -300,6 +300,11 @@ fn run() -> Result<ExitCode> {
             };
             native::insight::inspect(&project.root, name, *production, *json)?;
         }
+        Action::Sbom { production } => {
+            let project = find()?;
+            ensure!(!project.is_deno(), "Deno graphs require Deno's own tools");
+            native::insight::sbom::write(&project.root, *production)?;
+        }
         Action::Info { json } | Action::Doctor { all: false, json } => {
             let ready = report::inspect(&registry()?, &find()?, *json)?;
             if !ready && matches!(action, Action::Doctor { .. }) {
