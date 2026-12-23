@@ -31,6 +31,9 @@ pub(crate) struct Options {
     /// Read a trusted snapshot saved by an earlier online audit. No network requests.
     #[arg(long, value_name = "FILE")]
     offline: Option<PathBuf>,
+    /// Reject offline snapshots older than this many seconds.
+    #[arg(long, value_name = "SECONDS")]
+    max_age: Option<u64>,
     /// Save the inventory and advisory response to a new private file.
     #[arg(long, requires = "online", value_name = "FILE")]
     save: Option<PathBuf>,
@@ -111,6 +114,10 @@ fn check(options: &Options, home: &Path, cwd: &Path, preferred: Option<&str>) ->
         options.online || options.offline.is_some(),
         "choose --online to send package names and versions to the configured npm registry or --offline FILE to use a saved snapshot"
     );
+    ensure!(
+        options.max_age.is_none() || options.offline.is_some(),
+        "--max-age requires --offline FILE"
+    );
     if let Some(path) = &options.save {
         ensure!(
             !path.try_exists()? && !path.is_symlink(),
@@ -119,6 +126,18 @@ fn check(options: &Options, home: &Path, cwd: &Path, preferred: Option<&str>) ->
     }
     let projects = inventories(options, home, cwd, preferred)?;
     let snapshot = Snapshot::load(&projects, options.offline.as_deref())?;
+    let age = if options.offline.is_some() {
+        let age = snapshot.age()?;
+        if let Some(limit) = options.max_age {
+            ensure!(
+                age <= limit,
+                "snapshot is {age}s old, exceeding --max-age {limit}; refresh with --online --save FILE"
+            );
+        }
+        Some(age)
+    } else {
+        None
+    };
     let ranges = snapshot.ranges()?;
     let mut reports = Vec::with_capacity(projects.len());
     let mut failed = false;
@@ -159,6 +178,8 @@ fn check(options: &Options, home: &Path, cwd: &Path, preferred: Option<&str>) ->
         struct Summary<'a> {
             status: &'static str,
             checked_at: u64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            snapshot_age_seconds: Option<u64>,
             offline: bool,
             severity: Severity,
             production: bool,
@@ -167,15 +188,16 @@ fn check(options: &Options, home: &Path, cwd: &Path, preferred: Option<&str>) ->
         crate::json(&Summary {
             status: if failed { "failed" } else { "passed" },
             checked_at: snapshot.checked_at,
+            snapshot_age_seconds: age,
             offline: options.offline.is_some(),
             severity: options.severity,
             production: options.production,
             projects: reports,
         })?;
     } else {
-        if options.offline.is_some() {
+        if let Some(age) = age {
             println!(
-                "Offline snapshot: {} (Unix seconds; not a live check)",
+                "Offline snapshot: {} (Unix seconds; {age}s old; not a live check)",
                 snapshot.checked_at
             );
         }

@@ -32,7 +32,19 @@ pub(super) struct Snapshot {
     advisories: BTreeMap<String, Vec<Advisory>>,
 }
 
+fn now() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)?
+        .as_secs())
+}
+
 impl Snapshot {
+    pub(super) fn age(&self) -> Result<u64> {
+        now()?
+            .checked_sub(self.checked_at)
+            .context("snapshot timestamp is in the future; check the clock and snapshot source")
+    }
+
     pub(super) fn load(projects: &[Inventory], offline: Option<&Path>) -> Result<Self> {
         if let Some(path) = offline {
             let file = File::open(path).context("opening advisory snapshot")?;
@@ -77,9 +89,7 @@ impl Snapshot {
         };
         Ok(Self {
             format: 1,
-            checked_at: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)?
-                .as_secs(),
+            checked_at: now()?,
             packages,
             advisories,
         })
