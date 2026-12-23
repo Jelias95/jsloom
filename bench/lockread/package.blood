@@ -1,0 +1,5 @@
+Package {
+    name: "lockread"
+    version: "0.1.0"
+    entry: "lockread.main"
+}

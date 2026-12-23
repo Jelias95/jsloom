@@ -1,0 +1,28 @@
+namespace lockread
+
+fn scan(text: str) -> u64 fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(text)?
+    let root = doc.root()
+    if root.get("packages") is .Some(packages) {
+        assert packages.is_object()
+        let fields = packages.fields()
+        let total: u64 = 0
+        while fields.next(packages) is .Some(field) {
+            if field.value.get("version") is .Some(node) {
+                if node.as_str_bytes() is .Some(version) {
+                    total += field.key().len * 31 + version.len
+                }
+            }
+        }
+        return total
+    }
+    assert false
+    0
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text("package-lock.json")?
+    let total: u64 = 0
+    for _ in 0..64u64 { total += scan(text)? }
+    std.sys.Stdio.write_out("${total}\n")?
+}
