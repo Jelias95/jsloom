@@ -46,6 +46,8 @@ Check with `jsl --version`. **Rerun the installer to upgrade.** No administrator
 
 In an existing checkout, start with **`jsl info`**. It shows the runtime, manager, install status and a short list of scripts or Deno tasks. Use `jsl run` for the full list or `jsl info --json` for automation. None of these commands install dependencies or run project code.
 
+Not sure what the first run will do? `jsl run --dry-run test` previews setup and hook policy without provisioning tools, installing dependencies or executing the script. The same option works on `exec`. It checks local inputs, not whether a binary will exist after installation or what the launched program will do.
+
 In a **trusted** project, pick a script and run it. You don't need a separate install step. In a workspace, JSLoom installs at the root and runs the script in the selected member.
 
 ```sh
@@ -128,6 +130,8 @@ JSLoom reads `workspace` in `deno.json` or `deno.jsonc`, including explicit memb
 | Add a runtime or development dependency | `jsl add zod` · `jsl add -D typescript` |
 | Remove a dependency | `jsl remove zod` |
 | Check for updates | `jsl outdated` · `jsl outdated --all` |
+| Explain locked dependencies without installing | `jsl tree` · `jsl why is-number` |
+| Check locked packages against npm advisories | `jsl audit --online` (shares package names and versions) |
 | Install a managed runtime or manager | `jsl install node@22` · `jsl install pnpm@10` |
 | Pin the current project | `jsl pin node@24`, `jsl pin bun@1` or `jsl pin deno@2` writes the corresponding exact version file |
 | Run a standalone package through npm, possibly downloading it | `jsl x prettier@3 --version` |
@@ -145,6 +149,15 @@ jsl -C ../feature info --json
 jsl -C ../feature worktrees --json
 jsl -C ../feature doctor --json && jsl -C ../feature run --no-sync test
 ```
+
+```sh
+jsl run --dry-run --json test               # Inspect setup, downloads and hook policy
+jsl run --no-sync --report ../run.json test # Write a new file; preserve child output
+```
+
+A preview returns `state: "planned"` or a nonzero `state: "blocked"` with a reason. `setup.expected` describes the likely installer given current inputs. The `may_*` fields describe permissions, not a guarantee that a download or write will occur. `--no-sync` prevents an install even if inputs change after inspection. `--prepare` prevents install hooks, not execution of the requested script.
+
+Use `--report FILE` on `run` or `exec` to distinguish a child failure (`{"phase":"child","exit_code":1}`) from a JSLoom setup or launch error (`{"phase":"jsloom","error":"…"}`). Pick a new file outside the checkout; relative paths resolve after `-C`. With reports `jsl` waits for the launched command instead of replacing itself. The child keeps its stdout, stderr and exit status. Missing or incomplete reports are errors, not success. Pass literal script flags after `--`, for example `jsl run test -- --json`.
 
 **Agent decision path**
 
@@ -218,6 +231,25 @@ eval "$(jsl env --off)"  # Remove JSLoom's shims from PATH
 On Windows use `jsl env | Invoke-Expression` in PowerShell and `jsl env --off | Invoke-Expression` to deactivate.
 
 Activation adds shims for `node`, `npm`, `npx`, `pnpm`, `yarn`, `bun` and `deno`. Changing directories doesn't execute code. Invoking a shim can install a tool but doesn't automatically sync dependencies. Keep one `PATH` manager in charge: avoid competing fnm/nvm auto-switch hooks. JSLoom never edits your shell profile.
+
+## Inspect and audit dependencies
+
+`jsl tree` shows the locked graph; `jsl why NAME` explains a dependency. Neither runs project code, installs packages or queries a registry. Use `--production` to exclude dependencies reachable only from development dependencies and `--json` for automation.
+
+```sh
+jsl why is-number --json
+jsl audit --online --production --severity high
+jsl audit --online --save ../advisories.json
+jsl audit --offline ../advisories.json --json
+```
+
+`--online` explicitly sends the deduplicated package names and versions to the configured [npm registry](#proxies-and-mirrors) bulk advisory endpoint. **This can include private package names.** JSLoom doesn't read npm credentials, follow audit redirects or fall back to the public registry if a mirror fails. `--all` checks all registered installations, not just the current directory. It needs permission to send their combined inventory if used online.
+
+Keep snapshots private. Only load a snapshot you trust: it records the queried versions, response and time, not an independently signed or continuously updated database. Offline checks refuse missing versions. An older snapshot cannot find newly published advisories. Neither mode edits dependencies or runs `audit fix`.
+
+Exit `0` means no findings at or above the threshold, `1` means findings meet it, and `2` means the audit couldn't complete. Lower-severity findings remain visible. Review the dependency path and affected range, update the direct dependency that brings it in, then rerun the audit. This checks known advisories, not malware or whether vulnerable code is reachable.
+
+These commands use native locks and the [supported lock import formats](#migrate-an-existing-project). Unsupported graphs are errors, not clean scans. Keep using your manager's audit command for unsupported projects and manager-specific policies.
 
 ## Native mode
 
@@ -383,6 +415,9 @@ cargo test --locked
 cargo build --locked --release
 export JSLOOM_BIN="$PWD/target/release/jsl"
 python3 -B tests/agents.py
+python3 -B tests/network.py
+python3 -B tests/insight.py
+python3 -B tests/preview.py
 python3 -B tests/native.py
 python3 -B tests/node_selection.py  # Node 24 LTS and a managed Node 22 download
 python3 -B tests/runtimes.py        # Real Bun and Deno, including a Git snapshot
@@ -400,6 +435,8 @@ Integration tests need Git, Python 3 and a real Node distribution with npm. The 
 For the same targeted mutation check as CI, install [cargo-mutants](https://github.com/sourcefrog/cargo-mutants) 27.1.0 and run `bash tests/mutations.sh` on Linux. It mutates initialization choices, Node version selection, dependency lookup, platform selection, name validation and Bun lock import, then runs the Rust tests. Inspect surviving changes in `mutants.out/` and add a behavioral assertion or simplify redundant code. The gate covers these decisions, not every branch in the CLI.
 
 `bench/launch.py` reports warm launch median and p95. Linux x64 release CI checks the median direct runner against Node and npm on the same runner. `bench/resolve.py` measures a native `add` in fresh homes with empty caches and rejects comparisons if the lock bytes differ. Use exact package versions; network latency is included.
+
+The [lock reader experiment](bench/lockread) is separate from production. Run `bash bench/lockread/run.sh` on Linux x86-64-v3 with Blood 0.0.19, Clang 18, Rust 1.100.1, Python 3 and GNU time. It compares Blood's JSON document reader with Rust `serde_json` DOM, typed and streaming readers on a pinned npm CLI lockfile. Each sample reads the file once and parses it 64 times. A Python reference checks the aggregate of path and version lengths. This measures parsing and field access, not installation, dependency resolution or full semantic equivalence. Blood is not required to build or run JSLoom.
 
 For installation comparisons, run `python3 -B bench/prepare.py /path/to/bun-project --binary "$JSLOOM_BIN" --runs 11` with Bun and GNU time installed. It copies only `package.json` and `bun.lock` into temporary directories, warms isolated caches, then reports median fresh and already-prepared times and peak RSS from separate fresh runs. Use a standalone supported graph. These benchmarks accept `--baseline /path/to/older/jsl` for interleaved comparisons.
 

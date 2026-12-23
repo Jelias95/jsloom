@@ -62,6 +62,29 @@ pub fn registry(url: &str, dest: &Path, metadata: bool) -> Result<()> {
     transfer(url, dest, metadata, 128 << 20)
 }
 
+pub fn advisories(payload: &[u8], limit: u64) -> Result<Vec<u8>> {
+    let endpoint =
+        mirror::endpoint("https://registry.npmjs.org/-/npm/v1/security/advisories/bulk")?;
+    let mut response = transport::client()?
+        .post(endpoint.as_ref())
+        .config()
+        .max_redirects(0)
+        .build()
+        .header("Content-Type", "application/json")
+        .send(payload)
+        .context("requesting npm bulk advisories")?;
+    ensure!(
+        response.status() == ureq::http::StatusCode::OK,
+        "unexpected advisory response: {}",
+        response.status()
+    );
+    Ok(response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()?)
+}
+
 fn transfer(url: &str, dest: &Path, metadata: bool, limit: u64) -> Result<()> {
     let endpoint = mirror::endpoint(url)?;
     let mut request = transport::client()?.get(endpoint.as_ref());

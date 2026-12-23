@@ -25,6 +25,11 @@ class Handler(BaseHTTPRequestHandler):
             (self.path, self.headers.get("Proxy-Authorization"))
         )
 
+    def do_POST(self):
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.posts.append((self.path, json.loads(data)))
+        self.do_GET()
+
     def do_GET(self):
         self.record()
         payload = self.server.routes.get(self.path)
@@ -72,6 +77,7 @@ def certificate(base):
         "-extfile ext -days 1 -out cert"
     )
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(base / "cert", base / "key")
     return context
 
@@ -91,6 +97,7 @@ class NetworkTests(ProjectCase):
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server.routes = {}
         server.requests = []
+        server.posts = []
         if context:
             server.socket = context.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever, args=(0.02,))
@@ -173,6 +180,59 @@ class NetworkTests(ProjectCase):
             native["packages"]["node_modules/tiny"]["resolved"],
             "https://registry.npmjs.org" + path,
         )
+
+    def test_audit_consent_thresholds_and_snapshot_coverage(self):
+        manifest = {"name": "private-app", "devDependencies": {"tiny": "1.0.0"}}
+        self.manifest.write_text(json.dumps(manifest))
+        record = {
+            "version": "1.0.0",
+            "resolved": "https://registry.npmjs.org/tiny/-/tiny-1.0.0.tgz",
+            "integrity": "sha512-" + base64.b64encode(bytes(64)).decode(),
+        }
+        lock = {
+            "lockfileVersion": 3,
+            "packages": {"": manifest, "node_modules/tiny": record},
+        }
+        original = self.app / "package-lock.json"
+        original.write_text(json.dumps(lock))
+        api = "/repo/registry.npmjs.org/-/npm/v1/security/advisories/bulk"
+        advisory = {
+            "id": 1,
+            "title": "Example",
+            "url": "https://example.org/advisory",
+            "severity": "high",
+            "vulnerable_versions": ">=0.5.0 <1.2.3",
+        }
+        self.mirror.routes[api] = json.dumps({"tiny": [advisory]}).encode()
+        audit = ("audit", "--json")
+        self.assertEqual(json.loads(self.jsl(*audit, code=2).stdout)["status"], "error")
+        self.assertFalse(self.mirror.requests)
+        snapshot = self.base / "snapshot.json"
+        result = self.jsl(*audit, "--online", "--save", snapshot, code=1)
+        self.assertEqual(self.mirror.posts, [(api, {"tiny": ["1.0.0"]})])
+        finding = json.loads(result.stdout)["projects"][0]["findings"][0]
+        self.assertEqual((finding["name"], finding["severity"]), ("tiny", "high"))
+        self.assertFalse((self.app / "node_modules").exists())
+        self.jsl("migrate")
+        offline = (*audit, "--offline", snapshot)
+        report = json.loads(self.jsl(*offline, "--severity", "critical").stdout)
+        self.assertEqual(report["projects"][0]["findings"], [finding])
+        self.assertEqual(
+            json.loads(self.jsl(*offline, "--production").stdout)["projects"][0][
+                "packages"
+            ],
+            0,
+        )
+        data = json.loads(snapshot.read_text())
+        data["packages"]["tiny"] = ["1.0.1"]
+        snapshot.write_text(json.dumps(data))
+        self.assertIn("does not cover", self.jsl(*offline, code=2).stdout)
+        self.assertEqual(self.mirror.requests, [(api, None)])
+        self.mirror.routes[api] = b'{"error":"access denied"}'
+        self.assertEqual(
+            json.loads(self.jsl(*audit, "--online", code=2).stdout)["status"], "error"
+        )
+        self.assertEqual(json.loads(original.read_text()), lock)
 
     def test_node_bypass_and_index_isolation(self):
         self.env.update(HTTPS_PROXY="http://127.0.0.1:1", NO_PROXY="other, 127.0.0.1")

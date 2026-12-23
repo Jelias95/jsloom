@@ -1,6 +1,7 @@
 mod bun;
 mod graph;
 mod hooks;
+pub(crate) mod insight;
 mod install;
 pub(crate) mod local;
 mod migrate;
