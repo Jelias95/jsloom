@@ -63,6 +63,8 @@ The first run can download tools and packages. Later runs check the installed tr
 
 Use `jsl sync` to force a dependency install. `jsl install node@22` installs a **tool**, not the project's dependencies. For examples and options, try `jsl help run` or `jsl --help`.
 
+For version ranges, spaces mean **and**, `||` means **or**. Use `>=22 <25` for Node 22 through 24. `>24 <25` matches no stable release: `>24` excludes the entire 24.x line.
+
 <details>
 <summary>Optional: speed up repeated runs without migrating</summary>
 

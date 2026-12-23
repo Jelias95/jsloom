@@ -18,7 +18,11 @@ struct Metadata<'a> {
 
 type Peers = BTreeMap<String, BTreeSet<String>>;
 
-fn select(name: &str, constraints: &[node_semver::Range], data: &Metadata<'_>) -> Result<Value> {
+fn select(
+    name: &str,
+    constraints: &[crate::requirement::Requirement],
+    data: &Metadata<'_>,
+) -> Result<Value> {
     let version = data
         .versions
         .keys()

@@ -5,8 +5,9 @@ pub fn managed_only() -> bool {
     std::env::var_os("JSLOOM_MANAGED_ONLY").is_some_and(|value| value == "1")
 }
 
+use crate::requirement::Requirement;
 use anyhow::{Context, Result, bail, ensure};
-use node_semver::{Range, Version};
+use node_semver::Version;
 use serde_json::Value;
 use std::{
     fs::{self, File},
@@ -35,7 +36,7 @@ impl Node {
 enum Spec {
     Latest,
     Lts(Option<String>),
-    Range(Range),
+    Range(Requirement),
 }
 
 struct Entry {
@@ -98,93 +99,9 @@ fn parse_spec(input: &str) -> Result<Spec> {
         );
         return Ok(Spec::Lts(Some(name.to_owned())));
     }
-    validate_range(spec).with_context(|| format!("invalid Node version spec {spec:?}"))?;
-    let range = Range::parse(spec)
-        .map_err(|err| anyhow::anyhow!("invalid Node version spec {spec:?}: {err}"))?;
+    let range =
+        Requirement::parse(spec).with_context(|| format!("invalid Node version spec {spec:?}"))?;
     Ok(Spec::Range(range))
-}
-
-/// `node-semver` parses loosely and silently drops unknown tokens, so `1.2.3
-/// junk` would otherwise become `1.2.3`. Accept only partial versions,
-/// operators, caret/tilde ranges, hyphen ranges and `||` alternatives.
-pub(crate) fn validate_range(spec: &str) -> Result<()> {
-    let mut needs_version = false;
-    let mut ends_with_version = false;
-    for token in spec.split_whitespace() {
-        if token == "||" {
-            ensure!(
-                ends_with_version && !needs_version,
-                "dangling range operator"
-            );
-            needs_version = false;
-            ends_with_version = false;
-            continue;
-        }
-        if needs_version {
-            ensure!(
-                partial_ok(token),
-                "expected a version after a range operator"
-            );
-            needs_version = false;
-            ends_with_version = true;
-            continue;
-        }
-        if token == "-" {
-            ensure!(ends_with_version, "hyphen range needs a lower bound");
-            ends_with_version = false;
-            continue;
-        }
-        let (operator, rest) = if let Some(rest) = token
-            .strip_prefix(">=")
-            .or_else(|| token.strip_prefix("<="))
-        {
-            (">=", rest)
-        } else if let Some(rest) = token.strip_prefix('>').or_else(|| token.strip_prefix('<')) {
-            (">", rest)
-        } else if let Some(rest) = token.strip_prefix("~>") {
-            ("~>", rest)
-        } else if let Some(rest) = token.strip_prefix('^').or_else(|| token.strip_prefix('~')) {
-            ("^", rest)
-        } else if let Some(rest) = token.strip_prefix('=') {
-            ("=", rest)
-        } else {
-            ("", token)
-        };
-        if rest.is_empty() {
-            ensure!(!operator.is_empty(), "expected a version, got {token:?}");
-            needs_version = true;
-            continue;
-        }
-        ensure!(partial_ok(rest), "invalid version component {rest:?}");
-        ends_with_version = true;
-    }
-    ensure!(
-        !needs_version && ends_with_version,
-        "incomplete version range {spec:?}"
-    );
-    Ok(())
-}
-
-fn partial_ok(token: &str) -> bool {
-    let token = token.strip_prefix(['v', 'V']).unwrap_or(token);
-    let core_end = token.find(['-', '+']).unwrap_or(token.len());
-    let (core, qualifier) = token.split_at(core_end);
-    if !qualifier.is_empty() {
-        let identifiers = qualifier
-            .trim_start_matches(['-', '+'])
-            .split('.')
-            .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-        if !identifiers {
-            return false;
-        }
-    }
-    let components: Vec<&str> = core.split('.').collect();
-    (1..=3).contains(&components.len())
-        && components.iter().all(|part| {
-            !part.is_empty()
-                && (matches!(*part, "x" | "X" | "*") || part.bytes().all(|b| b.is_ascii_digit()))
-        })
-        && (qualifier.is_empty() || components.len() == 3)
 }
 
 fn accepts(spec: &Spec, version: &Version, lts: Option<&str>) -> bool {
@@ -600,6 +517,15 @@ mod tests {
         assert!(pick_spec("21", x64).is_none());
         assert!(pick_spec("24.3.1", "linux-arm64").is_some());
         assert!(pick_spec("22.14.0", "linux-arm64").is_none());
+    }
+
+    #[test]
+    fn conflicting_constraints_do_not_pick_a_release() {
+        assert!(pick_spec(">24 <25", "linux-x64").is_none());
+        assert_eq!(
+            pick_spec(">24 <25 || 20", "linux-x64").as_deref(),
+            Some("20.10.0")
+        );
     }
 
     #[test]

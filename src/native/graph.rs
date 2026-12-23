@@ -122,11 +122,10 @@ pub fn dependencies(record: &Value, root: bool) -> Result<BTreeMap<&str, &str>> 
     Ok(result)
 }
 
-pub fn range(spec: &str) -> Result<node_semver::Range> {
+pub fn range(spec: &str) -> Result<crate::requirement::Requirement> {
     ensure!(spec.len() <= 512, "dependency specifier too long");
-    crate::node::validate_range(spec)
-        .with_context(|| format!("unsupported package range {spec:?}"))?;
-    Ok(node_semver::Range::parse(spec)?)
+    crate::requirement::Requirement::parse(spec)
+        .with_context(|| format!("unsupported package range {spec:?}"))
 }
 
 pub(super) fn split_spec(text: &str) -> Result<(&str, &str)> {
