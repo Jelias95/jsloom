@@ -20,7 +20,7 @@ Start here:
 Commands:
   Project       info  run  exec  node  doctor  init
   Dependencies  sync  add  remove  outdated  prepare  migrate  export
-  Inspect       tree  why  audit
+  Inspect       tree  why  audit  sbom
   Worktrees     worktrees  isolate  scan  list  dashboard
   Tools         install  pin  env  x  tool
   Storage       storage  sleep  clean  gc
@@ -97,6 +97,12 @@ pub enum Action {
         /// Print a machine-readable explanation.
         #[arg(long)]
         json: bool,
+    },
+    /// Write a CycloneDX 1.6 JSON software bill of materials for the locked graph.
+    Sbom {
+        /// Omit dependencies reachable only through development dependencies.
+        #[arg(long)]
+        production: bool,
     },
     /// Check locked npm packages for known vulnerabilities without installing them.
     #[command(

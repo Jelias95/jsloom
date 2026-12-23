@@ -1,3 +1,4 @@
+pub(crate) mod sbom;
 use super::{LOCK, MANIFEST, Packages, graph, migrate, read, read_lock};
 use anyhow::{Result, ensure};
 use serde::Serialize;
@@ -34,7 +35,7 @@ struct Edge<'a> {
     to: &'a str,
 }
 
-fn load(root: &Path) -> Result<Packages> {
+fn load(root: &Path) -> Result<(Value, Packages)> {
     let manifest: Value = serde_json::from_slice(&read(root, MANIFEST)?)?;
     let lock = if root.join(LOCK).try_exists()? {
         read_lock(root)?
@@ -42,7 +43,7 @@ fn load(root: &Path) -> Result<Packages> {
         migrate::import(root, &manifest)?
     };
     graph::validate(&manifest, &lock.packages)?;
-    Ok(lock.packages)
+    Ok((manifest, lock.packages))
 }
 
 // Keep a predecessor per physical location, not per name: nested copies can
@@ -106,11 +107,11 @@ fn walk<'a>(
 }
 
 pub(crate) fn inventory(root: &Path, production: bool) -> Result<Vec<Package>> {
-    walk(&load(root)?, production, |_| {})
+    walk(&load(root)?.1, production, |_| {})
 }
 
 pub(crate) fn inspect(root: &Path, name: Option<&str>, production: bool, json: bool) -> Result<()> {
-    let packages = load(root)?;
+    let (_, packages) = load(root)?;
     let mut edges = Vec::new();
     let nodes = walk(&packages, production, |e| edges.push(e))?;
     if let Some(query) = name {
