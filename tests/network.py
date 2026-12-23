@@ -181,6 +181,29 @@ class NetworkTests(ProjectCase):
             "https://registry.npmjs.org" + path,
         )
 
+    def test_audit_snapshot_freshness_never_falls_back_to_network(self):
+        self.manifest.write_text('{"name":"audit-test"}')
+        (self.app / "package-lock.json").write_text(
+            '{"lockfileVersion":3,"packages":{"":{}}}'
+        )
+        path = self.base / "snapshot.json"
+        audit = ("audit", "--json")
+        offline = (*audit, "--offline", path)
+        error = self.jsl(*audit, "--online", "--max-age", "3600", code=2)
+        self.assertIn("--offline", json.loads(error.stdout)["error"])
+        snapshot = {"format": 1, "checked_at": 1, "packages": {}, "advisories": {}}
+        path.write_text(json.dumps(snapshot))
+        replay = json.loads(self.jsl(*offline).stdout)
+        self.assertGreater(replay["snapshot_age_seconds"], 3600)
+        stale = self.jsl(*offline, "--max-age", "3600", code=2)
+        self.assertEqual(json.loads(stale.stdout)["status"], "error")
+        self.assertIn("--max-age", json.loads(stale.stdout)["error"])
+        snapshot["checked_at"] = 2**64 - 1
+        path.write_text(json.dumps(snapshot))
+        future = self.jsl(*offline, "--max-age", "3600", code=2)
+        self.assertIn("future", json.loads(future.stdout)["error"])
+        self.assertFalse(self.mirror.requests)
+
     def test_audit_consent_thresholds_and_snapshot_coverage(self):
         manifest = {"name": "private-app", "devDependencies": {"tiny": "1.0.0"}}
         self.manifest.write_text(json.dumps(manifest))
@@ -215,7 +238,9 @@ class NetworkTests(ProjectCase):
         self.assertFalse((self.app / "node_modules").exists())
         self.jsl("migrate")
         offline = (*audit, "--offline", snapshot)
-        report = json.loads(self.jsl(*offline, "--severity", "critical").stdout)
+        report = json.loads(
+            self.jsl(*offline, "--max-age", "3600", "--severity", "critical").stdout
+        )
         self.assertEqual(report["projects"][0]["findings"], [finding])
         self.assertEqual(
             json.loads(self.jsl(*offline, "--production").stdout)["projects"][0][

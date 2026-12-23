@@ -244,12 +244,14 @@ jsl why is-number --json
 jsl sbom --production > bom.json
 jsl audit --online --production --severity high
 jsl audit --online --save ../advisories.json
-jsl audit --offline ../advisories.json --json
+jsl audit --offline ../advisories.json --max-age 86400 --json
 ```
 
 `--online` explicitly sends the deduplicated package names and versions to the configured [npm registry](#proxies-and-mirrors) bulk advisory endpoint. **This can include private package names.** JSLoom doesn't read npm credentials, follow audit redirects or fall back to the public registry if a mirror fails. `--all` checks all registered installations, not just the current directory. It needs permission to send their combined inventory if used online.
 
-Keep snapshots private. Only load a snapshot you trust: it records the queried versions, response and time, not an independently signed or continuously updated database. Offline checks refuse missing versions. An older snapshot cannot find newly published advisories. Neither mode edits dependencies or runs `audit fix`.
+For offline CI, `--max-age 86400` accepts a snapshot up to 24 hours old, measured in seconds from its recorded `checked_at` time, not the file's modification time. Older snapshots fail with exit `2` instead of silently passing or contacting a registry. Omit the limit to replay historical data. Offline JSON includes `snapshot_age_seconds`; future timestamps and missing versions are always rejected.
+
+Keep snapshots private. Only load a snapshot you trust: it records the queried versions, response and time, not an independently signed or continuously updated database. An older snapshot cannot find newly published advisories. Neither mode edits dependencies or runs `audit fix`.
 
 Exit `0` means no findings at or above the threshold, `1` means findings meet it, and `2` means the audit couldn't complete. Lower-severity findings remain visible. Review the dependency path and affected range, update the direct dependency that brings it in, then rerun the audit. This checks known advisories, not malware or whether vulnerable code is reachable.
 
