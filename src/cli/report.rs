@@ -64,6 +64,9 @@ pub fn inspect(db: &Registry, project: &Project, machine: bool) -> Result<bool> 
         }
         match state {
             "interrupted" => println!("  next: jsl sync to recover the interrupted install"),
+            state if state != "ready" && !scripts.is_empty() => println!(
+                "  next: jsl run --dry-run <script> to preview automatic setup before running code"
+            ),
             _ if !scripts.is_empty() => println!("  next: jsl run <script>"),
             "ready" => (),
             _ => println!("  next: jsl sync to install dependencies"),

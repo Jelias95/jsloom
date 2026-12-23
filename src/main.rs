@@ -1,3 +1,4 @@
+mod audit;
 mod backend;
 mod cli;
 mod dashboard;
@@ -48,7 +49,7 @@ fn has_install(root: &Path) -> bool {
         || root.join(".pnp.js").is_file()
 }
 
-fn exit(status: ExitStatus) -> ExitCode {
+fn exit_code(status: ExitStatus) -> i32 {
     #[cfg(unix)]
     let code = {
         use std::os::unix::process::ExitStatusExt;
@@ -58,7 +59,11 @@ fn exit(status: ExitStatus) -> ExitCode {
     };
     #[cfg(windows)]
     let code = status.code().unwrap_or(1);
-    ExitCode::from(code as u8)
+    code
+}
+
+fn exit(status: ExitStatus) -> ExitCode {
+    ExitCode::from(exit_code(status) as u8)
 }
 
 fn home() -> Result<PathBuf> {
@@ -135,7 +140,12 @@ fn run() -> Result<ExitCode> {
             shell::env_script(&home, *off)?;
             return Ok(ExitCode::SUCCESS);
         }
-        Action::Run { script: None, .. } => {
+        Action::Run {
+            script: None,
+            options,
+            ..
+        } => {
+            ensure!(options.report.is_none(), "--report requires a script");
             let project = find()?;
             let mut names = project.script_names().peekable();
             if names.peek().is_none() {
@@ -277,6 +287,19 @@ fn run() -> Result<ExitCode> {
             inactive,
             apply,
         } => registry()?.clean(*unused || inactive.is_none(), *inactive, *apply)?,
+        Action::Audit(options) => return audit::run(options, &home, &cwd, preferred),
+        Action::Tree { production, json }
+        | Action::Why {
+            production, json, ..
+        } => {
+            let project = find()?;
+            ensure!(!project.is_deno(), "Deno graphs require Deno's own tools");
+            let name = match &action {
+                Action::Why { name, .. } => Some(name.as_str()),
+                _ => None,
+            };
+            native::insight::inspect(&project.root, name, *production, *json)?;
+        }
         Action::Info { json } | Action::Doctor { all: false, json } => {
             let ready = report::inspect(&registry()?, &find()?, *json)?;
             if !ready && matches!(action, Action::Doctor { .. }) {
@@ -293,13 +316,13 @@ fn run() -> Result<ExitCode> {
             direct,
             options,
         } => {
-            return checkout()?.launch(
+            return options.execute(
+                checkout,
                 Target::Script {
                     name,
                     args,
                     direct: *direct,
                 },
-                options.mode(),
                 &usage,
             );
         }
@@ -308,7 +331,7 @@ fn run() -> Result<ExitCode> {
             args,
             options,
         } => {
-            return checkout()?.launch(Target::Binary { name, args }, options.mode(), &usage);
+            return options.execute(checkout, Target::Binary { name, args }, &usage);
         }
         Action::Prepare {
             dry_run,

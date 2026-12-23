@@ -1,3 +1,4 @@
+mod launch;
 pub mod report;
 pub mod setup;
 
@@ -19,6 +20,7 @@ Start here:
 Commands:
   Project       info  run  exec  node  doctor  init
   Dependencies  sync  add  remove  outdated  prepare  migrate  export
+  Inspect       tree  why  audit
   Worktrees     worktrees  isolate  scan  list  dashboard
   Tools         install  pin  env  x  tool
   Storage       storage  sleep  clean  gc
@@ -50,6 +52,15 @@ pub struct LaunchOptions {
     /// Use a supported lock without install hooks.
     #[arg(long, conflicts_with = "no_sync")]
     pub prepare: bool,
+    /// Preview setup and execution without downloading, installing or running project code.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Print the preview as JSON.
+    #[arg(long, requires = "dry_run")]
+    pub json: bool,
+    /// Write the result to a new JSON file without capturing child output.
+    #[arg(long, conflicts_with = "dry_run", value_name = "FILE")]
+    pub report: Option<PathBuf>,
 }
 
 impl LaunchOptions {
@@ -67,6 +78,31 @@ impl LaunchOptions {
 
 #[derive(Subcommand)]
 pub enum Action {
+    /// Display the locked dependency graph without installing packages.
+    Tree {
+        /// Omit dependencies reachable only through development dependencies.
+        #[arg(long)]
+        production: bool,
+        /// Print a machine-readable graph.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain why a locked dependency is present.
+    Why {
+        /// Package name or alias.
+        name: String,
+        /// Omit dependencies reachable only through development dependencies.
+        #[arg(long)]
+        production: bool,
+        /// Print a machine-readable explanation.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check locked npm packages for known vulnerabilities without installing them.
+    #[command(
+        after_help = "Choose --online to share package names and versions with the configured npm registry, or --offline FILE for a trusted snapshot. Exit 0: below threshold; 1: findings; 2: incomplete audit."
+    )]
+    Audit(crate::audit::Options),
     /// Discover projects without installing dependencies or adopting existing trees.
     Scan {
         /// Folder to search.
@@ -104,7 +140,7 @@ pub enum Action {
     },
     /// Install from a supported lock without migrating or running install hooks.
     #[command(
-        after_help = "Check first: jsl prepare --dry-run --json\nFor workspaces or manager-specific installs, use 'jsl sync'."
+        after_help = "Check first: jsl prepare --dry-run --json\nSecond checkout: jsl -C ../feature prepare --offline, then jsl -C ../feature run --no-sync test\nFor workspaces or manager-specific installs, use 'jsl sync'."
     )]
     Prepare {
         /// Check local lock and manifest compatibility without installing or fetching.
@@ -192,7 +228,9 @@ pub enum Action {
         json: bool,
     },
     /// Install project dependencies even if they look current.
-    #[command(after_help = "Usually 'jsl run <script>' is enough. It syncs only when needed.")]
+    #[command(
+        after_help = "Delegated installs may download packages, run hooks and change locks. For a supported npm lock and a warm cache, use 'jsl prepare --offline'."
+    )]
     Sync {
         /// Native or Deno: require an existing lock and reject dependency drift.
         #[arg(long)]
@@ -209,7 +247,7 @@ pub enum Action {
     },
     /// List scripts or tasks, or install dependencies if needed and run one.
     #[command(
-        after_help = "Examples:\n  jsl run                     List scripts without installing\n  jsl run test -- --watch     Pass --watch to the test script\n  jsl run --no-sync test      Run only if already set up\n\nPut JSLoom options before the script name."
+        after_help = "Examples:\n  jsl run                     List scripts without installing\n  jsl run test -- --watch     Pass --watch to the test script\n  jsl run --dry-run test      Preview installation and hook policy\n  jsl run --no-sync test      Run only if already set up\n\nAutomatic sync may download packages, run manager hooks and update locks. --prepare avoids install hooks, not script execution. Child exit codes pass through; use --report FILE to distinguish setup errors. Put JSLoom options before the script name."
     )]
     Run {
         #[command(flatten)]
@@ -218,7 +256,7 @@ pub enum Action {
         #[arg(long, requires = "script")]
         direct: bool,
         /// Package script or Deno task. Omit to list names.
-        #[arg(required_if_eq("prepare", "true"))]
+        #[arg(required_if_eq("prepare", "true"), required_if_eq("dry_run", "true"))]
         script: Option<String>,
         /// Arguments forwarded to the script.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

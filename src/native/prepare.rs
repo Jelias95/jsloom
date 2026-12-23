@@ -77,23 +77,25 @@ fn lock(project: &Project, data: &Value) -> Result<Lock> {
     Ok(lock)
 }
 
+pub(crate) fn compatible(project: &Project, db: &Registry) -> Result<usize> {
+    let root = &project.root;
+    db.require_idle(root)?;
+    publication::require_owned(root, db)?;
+    let data = inputs(root)?;
+    let lock = lock(project, &data)?;
+    let active = graph::validate(&data, &lock.packages)?;
+    for path in &active {
+        ensure!(
+            lock.packages[*path]["hasInstallScript"] != true,
+            "{path} declares install scripts; review before using jsl sync"
+        );
+    }
+    Ok(active.len())
+}
+
 pub fn preview(project: &Project, db: &Registry, machine: bool) -> Result<ExitCode> {
     let root = &project.root;
-    let inspect = || -> Result<usize> {
-        db.require_idle(root)?;
-        publication::require_owned(root, db)?;
-        let data = inputs(root)?;
-        let lock = lock(project, &data)?;
-        let active = graph::validate(&data, &lock.packages)?;
-        for path in &active {
-            ensure!(
-                lock.packages[*path]["hasInstallScript"] != true,
-                "{path} declares install scripts; review before using jsl sync"
-            );
-        }
-        Ok(active.len())
-    };
-    let result = inspect();
+    let result = compatible(project, db);
     if machine {
         crate::json(&serde_json::json!({
             "root": root, "manager": project.manager, "dry_run": true,

@@ -4,7 +4,7 @@ use crate::{
     node::{self, Node},
     project::{Install, Project},
     registry::Registry,
-    session::{ProjectGuard, handoff},
+    session::ProjectGuard,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -27,7 +27,7 @@ pub enum Target<'a> {
 }
 
 impl Target<'_> {
-    fn validate(&self, project: &Project) -> Result<()> {
+    pub(crate) fn validate(&self, project: &Project) -> Result<()> {
         match self {
             Self::Script { name, .. } => project.script(name),
             Self::Binary { name, .. } => crate::manager::validate_binary(name),
@@ -294,7 +294,7 @@ impl Checkout<'_> {
         }
     }
 
-    pub fn launch(self, target: Target<'_>, mode: LaunchMode, usage: &File) -> Result<ExitCode> {
+    pub fn launch(self, target: Target<'_>, mode: LaunchMode) -> Result<(Command, File)> {
         let project = &self.project;
         target.validate(project)?;
         let guard = ProjectGuard::acquire(self.home, &project.root, true)?;
@@ -326,7 +326,6 @@ impl Checkout<'_> {
         }
         let command = env.launch(self.home, project, target)?;
         drop(self.db);
-        let active = guard.running()?;
-        handoff(command, &[usage, &active])
+        Ok((command, guard.running()?))
     }
 }
