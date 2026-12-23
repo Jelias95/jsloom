@@ -1,0 +1,63 @@
+namespace dispatch
+
+fn plan(manifest: str, field: str, name: str) -> Option<str> fails { std.json.Bad } {
+    let doc = std.json.Doc.parse(manifest)?
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let body: Option<str> = .None
+    let sections = root.fields()
+    let seen = false
+    while sections.next(root) is .Some(section) {
+        if !section.key_eq(field) { continue }
+        if seen || !section.value.is_object() { return .None }
+        seen = true
+        let scripts = section.value.fields()
+        while scripts.next(section.value) is .Some(script) {
+            if script.key_eq(name) {
+                if body is .Some(_) { return .None }
+                let value = script.value.as_str()?
+                if value.len() == 0 { return .None }
+                body = .Some(value)
+            }
+        }
+    }
+    body
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } fails { std.json.Bad, std.Malformed, std.sys.IoError, std.os.Errno } {
+    let args: Vec<str> = []
+    for raw in std.os.args_bytes() { args.push(raw.to_str()?) }
+    if args.len() < 3 { return 2 }
+    let mode = args[0]
+    let manager = args[1]
+    let name = args[2]
+    if name.len() == 0 || name.byte(0) == '-' { return 2 }
+    let deno = manager == "deno"
+    if !deno && manager != "npm" && manager != "bun" { return 2 }
+    let text = std.sys.Fs.read_text(if deno { "deno.json" } else { "package.json" })?
+    let body = plan(text, if deno { "tasks" } else { "scripts" }, name)?
+    if body is .None { return 1 }
+    if mode == "plan" {
+        let script = body ?? ""
+        std.sys.Stdio.write_out("${script}\n")?
+        return 0
+    }
+    let engine = std.sys.Env.var("DISPATCH_ENGINE") ?? ""
+    if engine.len() == 0 || engine.byte(0) != '/' { return 2 }
+    let argv: Vec<str> = [engine.clone()]
+    let separator = mode == "guarded" || manager == "npm"
+    if mode == "guarded" {
+        argv.push("run")
+        argv.push("--no-sync")
+    } else if mode == "delegate" {
+        argv.push(if deno { "task" } else { "run" })
+    } else { return 2 }
+    let i: u64 = 0
+    for arg in move args {
+        if i >= 2 { argv.push(move arg) }
+        if i == 2 && separator { argv.push("--") }
+        i += 1
+    }
+    std.sys.exec_replace(engine, argv, std.sys.Env.snapshot())?
+    1
+}
