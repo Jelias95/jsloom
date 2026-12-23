@@ -56,7 +56,7 @@ fn bun_peers(record: &mut Value) -> Result<()> {
 }
 
 pub(super) fn import(bytes: &[u8]) -> Result<Packages> {
-    let mut lock: Value = serde_yaml_ng::from_slice(bytes)?;
+    let mut lock: Value = serde_saphyr::from_slice(bytes)?;
     ensure!(
         matches!(lock["lockfileVersion"].as_u64(), Some(1 | 2))
             && lock["workspaces"].as_object().is_some_and(|m| m.len() == 1),

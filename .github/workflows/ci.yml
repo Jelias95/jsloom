@@ -16,6 +16,9 @@ defaults:
     shell: bash
 
 jobs:
+  security:
+    uses: ./.github/workflows/security.yml
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -233,7 +236,7 @@ jobs:
   required:
     name: JSLoom checks
     if: always()
-    needs: [lint, unit, build, integration, migration, mutations, desktop]
+    needs: [security, lint, unit, build, integration, migration, mutations, desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

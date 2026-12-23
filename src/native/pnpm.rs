@@ -116,7 +116,7 @@ fn validate_context(packages: &Packages, snapshots: &Snapshots<'_>, lock: &Value
 }
 
 pub fn import(bytes: &[u8], manifest: &Value) -> Result<Packages> {
-    let lock: Value = serde_yaml_ng::from_slice(bytes)?;
+    let lock: Value = serde_saphyr::from_slice(bytes)?;
     ensure!(
         lock["lockfileVersion"] == "9.0",
         "expected pnpm lockfile v9"
@@ -297,5 +297,5 @@ pub fn export(packages: &Packages) -> Result<Vec<u8>> {
         lock["packages"][&id] = pkg;
         lock["snapshots"][&id] = snapshot;
     }
-    Ok(serde_yaml_ng::to_string(&lock)?.into_bytes())
+    Ok(serde_saphyr::to_string(&lock)?.into_bytes())
 }
