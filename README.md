@@ -131,6 +131,7 @@ JSLoom reads `workspace` in `deno.json` or `deno.jsonc`, including explicit memb
 | Remove a dependency | `jsl remove zod` |
 | Check for updates | `jsl outdated` · `jsl outdated --all` |
 | Explain locked dependencies without installing | `jsl tree` · `jsl why is-number` |
+| Export an offline CycloneDX 1.6 inventory | `jsl sbom --production > bom.json` |
 | Check locked packages against npm advisories | `jsl audit --online` (shares package names and versions) |
 | Install a managed runtime or manager | `jsl install node@22` · `jsl install pnpm@10` |
 | Pin the current project | `jsl pin node@24`, `jsl pin bun@1` or `jsl pin deno@2` writes the corresponding exact version file |
@@ -236,8 +237,11 @@ Activation adds shims for `node`, `npm`, `npx`, `pnpm`, `yarn`, `bun` and `deno`
 
 `jsl tree` shows the locked graph; `jsl why NAME` explains a dependency. Neither runs project code, installs packages or queries a registry. Use `--production` to exclude dependencies reachable only from development dependencies and `--json` for automation.
 
+`jsl sbom` writes a deterministic CycloneDX 1.6 JSON bill of materials to stdout. It identifies each locked installation by location, includes npm package URLs and archive hashes, and preserves dependency edges even for aliases and nested copies. Omit `--production` to include development dependencies. This describes the lock, not the files currently on disk. Treat the output as private if it includes internal package names.
+
 ```sh
 jsl why is-number --json
+jsl sbom --production > bom.json
 jsl audit --online --production --severity high
 jsl audit --online --save ../advisories.json
 jsl audit --offline ../advisories.json --json
