@@ -368,6 +368,8 @@ GC gives runtimes and caches a 30-day grace period. It protects selected and exp
 
 Submit changes by pull request. The **JSLoom checks** gate requires formatting, lint, unit, model, integration, solver, mutation, real-manager and desktop release jobs to pass on an up-to-date branch. Resolve review conversations before merging.
 
+The [dependency security workflow](.github/workflows/security.yml) checks `Cargo.lock` against RustSec on pull requests, pushes to `main` and daily. Known vulnerabilities and unmaintained crates fail the check. Run `cargo audit --deny unmaintained` locally with `cargo-audit` installed. This checks JSLoom itself, not the JavaScript projects it manages.
+
 **CLI simplicity is a review requirement.** Keep the everyday path `jsl info` → `jsl run <script>` without new flags, configuration files or shell setup. Prefer existing commands and safe automatic detection. Never infer permission to run hooks, migrate a project or delete data just to save a step.
 
 For any new command or flag, the PR must show the user task, explain why existing behavior can't handle it safely, and include a before/after example. Keep advanced options in command-specific help. Test the user-visible behavior and preserve existing script arguments, exit codes and JSON contracts.

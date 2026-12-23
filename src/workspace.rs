@@ -41,7 +41,7 @@ impl Members {
         if config.is_file() {
             let Some(pnpm) = fs::read(config)
                 .ok()
-                .and_then(|bytes| serde_yaml_ng::from_slice::<Pnpm>(&bytes).ok())
+                .and_then(|bytes| serde_saphyr::from_slice::<Pnpm>(&bytes).ok())
             else {
                 return Self::Recursive;
             };
