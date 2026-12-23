@@ -1,0 +1,6 @@
+Package {
+    name: "dispatch"
+    version: "0.1.0"
+    entry: "dispatch.main"
+    ffi: .Some { value: Ffi { symbols: ["execve"] } }
+}
