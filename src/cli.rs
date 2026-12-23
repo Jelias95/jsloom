@@ -1,6 +1,7 @@
 mod launch;
 pub mod report;
 pub mod setup;
+pub mod which;
 
 use clap::{Args, Parser, Subcommand};
 use std::{ffi::OsString, path::PathBuf};
@@ -18,7 +19,7 @@ Start here:
   jsl init           Start a project (Node by default, or bun / deno)
 
 Commands:
-  Project       info  run  exec  node  doctor  init
+  Project       info  which  run  exec  node  doctor  init
   Dependencies  sync  add  remove  outdated  prepare  migrate  export
   Inspect       tree  why  audit  sbom
   Worktrees     worktrees  isolate  scan  list  dashboard
@@ -283,6 +284,18 @@ pub enum Action {
         /// Arguments forwarded to Node.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
+    },
+    /// Resolve the local Node executable without downloading or running code.
+    #[command(
+        after_help = "Examples:\n  jsl which node             Use this checkout's Node selection\n  jsl which node@22          Resolve an explicit local Node spec\n  jsl which node --json      Print the spec, selected node and executable as JSON\n\nRead-only: never downloads, runs project scripts or uses shell shims. Prints an absolute executable path, or exits 1 when no matching local Node is installed. --json returns null selected_node and executable fields when unavailable."
+    )]
+    Which {
+        /// Tool to resolve: node or node@SPEC.
+        #[arg(value_name = "TOOL")]
+        tool: String,
+        /// Print the selected node and executable path as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Add dependencies through the project's package manager.
     Add {

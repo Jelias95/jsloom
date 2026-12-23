@@ -54,13 +54,16 @@ In a **trusted** project, pick a script and run it. You don't need a separate in
 jsl run test                  # Sync if needed, then run test
 jsl run test -- --help        # Forward arguments to the script
 jsl exec tsc --noEmit         # Run an installed project binary
-jsl node -p process.execPath  # Show the selected Node; no dependency sync
+jsl node -p process.execPath  # Run the selected Node; no dependency sync
+jsl which node                # Print the absolute local Node path; no download
 jsl doctor                    # Check the recorded install against current inputs
 ```
 
 The first run can download tools and packages. Later runs check the installed tree and hash project inputs. **Installs and scripts can execute code, use credentials and change files.** JSLoom is not a sandbox.
 
 Use `jsl sync` to force a dependency install. `jsl install node@22` installs a **tool**, not the project's dependencies. For examples and options, try `jsl help run` or `jsl --help`.
+
+For version ranges, spaces mean **and**, `||` means **or**. Use `>=22 <25` for Node 22 through 24. `>24 <25` matches no stable release: `>24` excludes the entire 24.x line.
 
 <details>
 <summary>Optional: speed up repeated runs without migrating</summary>
@@ -134,6 +137,7 @@ JSLoom reads `workspace` in `deno.json` or `deno.jsonc`, including explicit memb
 | Export an offline CycloneDX 1.6 inventory | `jsl sbom --production > bom.json` |
 | Check locked packages against npm advisories | `jsl audit --online` (shares package names and versions) |
 | Install a managed runtime or manager | `jsl install node@22` · `jsl install pnpm@10` |
+| Resolve a local Node executable without downloads or shims | `jsl which node` · `jsl which node@22 --json` |
 | Pin the current project | `jsl pin node@24`, `jsl pin bun@1` or `jsl pin deno@2` writes the corresponding exact version file |
 | Run a standalone package through npm, possibly downloading it | `jsl x prettier@3 --version` |
 | Install a persistent CLI in an isolated npm prefix | `jsl tool install prettier@3` |
@@ -204,6 +208,8 @@ jsl isolate --ref HEAD~1 test -- --watch
 **Node**, in priority order: `devEngines.runtime` or `engines.runtime` for Node, `.node-version`, `.nvmrc`, `volta.node`, ancestor version files up to the Git boundary, `engines.node`, then `lts/*`. An exact pin is the reproducible choice.
 
 JSLoom chooses the highest compatible **local** Node across managed, fnm, nvm and system installations. Managed wins a version tie. Installing an older Node for another checkout won't downgrade an unpinned project. A newer matching local release can change selection; `doctor` flags a mismatch with the last sync. Pin an exact release to prevent drift. `JSLOOM_MANAGED_ONLY=1` disables borrowing. Downloads are verified against the official SHA-256 manifest over HTTPS.
+
+`jsl which node` resolves the same project, inherited ancestor or explicit `node@SPEC` selection without downloading, running project code or activating shims. It works without a project and prints an absolute executable path suitable for subprocesses. With `--json`, it returns `spec`, `selected_node` (`version`, `source` and the same bin-directory `path` as `info`) and `executable`. If no matching local Node is installed, `selected_node` and `executable` are null and the command exits 1 with an actionable error; install the runtime or run in a trusted project to provision it.
 
 **Manager:** `jsloom.lock` selects native mode. Otherwise JSLoom reads `packageManager` and the manager lockfile. Conflicting signals stop the command. `--manager` is for unpinned projects. Unpinned pnpm uses 10, Bun uses 1, Deno uses 2 and Yarn uses 1 or 4 based on configuration. Manager pins must be numeric, not URLs.
 
@@ -425,7 +431,7 @@ python3 -B tests/network.py
 python3 -B tests/insight.py
 python3 -B tests/preview.py
 python3 -B tests/native.py
-python3 -B tests/node_selection.py  # Node 24 LTS and a managed Node 22 download
+python3 -B tests/node_selection.py  # `which`, LTS borrowing and a managed Node 22 download
 python3 -B tests/runtimes.py        # Real Bun and Deno, including a Git snapshot
 python3 tests/model.py
 uv run --no-project --with z3-solver==4.15.4.0 python tests/proofs.py

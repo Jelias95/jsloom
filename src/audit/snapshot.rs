@@ -1,6 +1,6 @@
 use super::{Inventory, Severity};
+use crate::requirement::Requirement;
 use anyhow::{Context, Result, ensure};
-use node_semver::Range;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,7 +12,7 @@ use std::{
 
 const LIMIT: u64 = 32 << 20;
 type Versions = BTreeMap<String, BTreeSet<String>>;
-type Ranges<'a> = BTreeMap<&'a str, Vec<(&'a Advisory, Range)>>;
+type Ranges<'a> = BTreeMap<&'a str, Vec<(&'a Advisory, Requirement)>>;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Advisory {
@@ -114,8 +114,10 @@ impl Snapshot {
                             .any(|s| s.chars().any(char::is_control)),
                     "invalid advisory for {name:?}"
                 );
-                crate::node::validate_range(spec).context("invalid advisory version range")?;
-                parsed.push((entry, Range::parse(spec)?));
+                parsed.push((
+                    entry,
+                    Requirement::parse(spec).context("invalid advisory version range")?,
+                ));
             }
             ranges.insert(name, parsed);
         }

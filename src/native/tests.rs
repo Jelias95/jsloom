@@ -6,6 +6,14 @@ fn package(name: &str, version: &str) -> Value {
 }
 
 #[test]
+fn locked_package_must_satisfy_every_bound_of_one_alternative() -> Result<()> {
+    let locked = package("example", "2.3.1");
+    assert!(!graph::satisfies(">2 <3 || 1", &locked)?);
+    assert!(graph::satisfies(">2 <3 || ^2.3", &locked)?);
+    Ok(())
+}
+
+#[test]
 fn bun_preserves_scoped_nested_versions_and_rejects_ambiguous_paths() -> Result<()> {
     let sri = format!("sha256-{}=", "A".repeat(43));
     let root = json!({"dependencies":{"@org/tool":"1", "@org/lib":"1"}});
